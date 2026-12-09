@@ -698,7 +698,7 @@
         <div class="mt-4 pt-4 border-t border-gray-800">
           <div id="create-playlist-form" class="hidden">
             <div style="display: flex; gap: 8px;">
-              <input type="text" id="new-playlist-name" placeholder="Playlist name" style="flex: 1; padding: 8px; background: rgba(0,0,0,0.2); border: 1px solid #333; border-radius: 4px; color: white;">
+              <input type="text" id="new-playlist-name" placeholder="Playlist name" onkeydown="if(event.key==='Enter'){event.preventDefault();app.createNewPlaylistFromModal();}" style="flex: 1; padding: 8px; background: rgba(0,0,0,0.2); border: 1px solid #333; border-radius: 4px; color: white;">
               <button class="btn btn-primary btn-sm" onclick="app.createNewPlaylistFromModal()">Create</button>
             </div>
           </div>
@@ -976,7 +976,7 @@
             
             <div id="playlists-content" class="hidden">
               <div style="display: flex; gap: 8px; margin-bottom: 24px; flex-wrap: wrap;">
-                <input type="text" id="new-playlist-input" class="search-input" placeholder="New playlist name..." style="flex: 1; min-width: 200px;">
+                <input type="text" id="new-playlist-input" class="search-input" placeholder="New playlist name..." onkeydown="if(event.key==='Enter'){event.preventDefault();app.createPlaylist();}" style="flex: 1; min-width: 200px;">
                 <button class="btn btn-primary" onclick="app.createPlaylist()"><i data-lucide="plus"></i> Create</button>
                 <select id="playlist-sort-select" class="dropdown-select" onchange="app.renderPlaylistsTab()">
                   <option value="newest">Newest Added</option>
@@ -1548,13 +1548,13 @@
     }
   </script>
   <script src="/js/audioDb.js"></script>
-  <script src="/js/database.js?v=81"></script>
+  <script src="/js/database.js?v=82"></script>
   <script src="/js/auth.js?v=76"></script>
   <script src="/js/notes.js?v=83"></script>
-  <script src="/js/playlists.js?v=78"></script>
+  <script src="/js/playlists.js?v=79"></script>
   <script src="/js/loops.js?v=78"></script>
   <script src="/js/audioRecorder.js?v=76"></script>
-  <script src="/app.js?v=128"></script>
+  <script src="/app.js?v=129"></script>
   <!-- Share Modal -->
   <div class="modal-overlay hidden" id="share-modal" onclick="app.closeShareModal()" style="z-index: 9999;">
     <div class="modal-card" style="max-width: 450px; padding: 24px; text-align: left;" onclick="event.stopPropagation()">

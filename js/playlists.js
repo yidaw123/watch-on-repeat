@@ -359,6 +359,13 @@ class PlaylistsMixin {
     if (!confirmed) return;
     const playlists = this.getDb('playlists');
     const filtered = playlists.filter(p => !(p.id === id && p.userId === this.state.user?.id));
+    try {
+      const deletedIds = JSON.parse(localStorage.getItem('wor_deleted_playlists') || '[]');
+      if (!deletedIds.includes(id)) {
+        deletedIds.push(id);
+        localStorage.setItem('wor_deleted_playlists', JSON.stringify(deletedIds));
+      }
+    } catch (e) { /* ignore malformed storage */ }
     this.saveDb('playlists', filtered);
     
     // Explicitly delete from Supabase so it's not orphaned
@@ -517,7 +524,8 @@ class PlaylistsMixin {
        userId: this.state.user.id,
        name: defaultName,
        isPublic: false,
-       createdAt: Date.now(),
+       createdAt: new Date().toISOString(),
+       updatedAt: new Date().toISOString(),
        videos: this.state.playlistQueue.map(v => ({
            id: generateSafeId(),
            videoId: v.id,
@@ -601,13 +609,25 @@ class PlaylistsMixin {
       return;
     }
 
+    const nowIso = new Date().toISOString();
+    const initialVideos = [];
+    if (this.state.currentVideo) {
+      initialVideos.push({
+        videoId: this.state.currentVideo.id,
+        platform: this.state.currentVideo.platform,
+        title: this.state.currentVideo.title,
+        thumbnail: this.state.currentVideo.thumbnail || '',
+        addedAt: Date.now()
+      });
+    }
     const newPlaylist = {
       id: 'pl_' + Date.now(),
       userId: this.state.user.id,
       name: name,
-      videos: [],
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString()
+      isPublic: false,
+      videos: initialVideos,
+      createdAt: nowIso,
+      updatedAt: nowIso
     };
     playlists.push(newPlaylist);
 
@@ -620,7 +640,14 @@ class PlaylistsMixin {
     if (form) form.classList.add('hidden');
     if (btn) btn.classList.remove('hidden');
 
-    this.addVideoToPlaylist(newPlaylist.id);
+    if (typeof this.updatePlaylistButtonUI === 'function') this.updatePlaylistButtonUI();
+    if (initialVideos.length > 0) {
+      this.showToast(`Added to ${this.escapeHtml(newPlaylist.name)}!`, 'check');
+    } else {
+      this.showToast("Playlist created!", "check-circle");
+    }
+    this.closePlaylistModal();
+    if (this.state.activeTab === 'playlists') this.renderPlaylistsTab();
   }
 
   closePlaylistModal() {

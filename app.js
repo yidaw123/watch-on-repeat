@@ -450,10 +450,30 @@ class WatchOnRepeat {
           await this.setUserFromSession(session);
         }
         
+        const flushDirtyPlaylists = () => {
+          if (this.state.user && this.state.isSyncedFromSupabase && localStorage.getItem('wor_playlists_dirty') === 'true') {
+            this.pushToSupabase('playlists', this.getDb('playlists'));
+          }
+        };
+        window.addEventListener('online', flushDirtyPlaylists);
+        document.addEventListener('visibilitychange', () => {
+          if (document.visibilityState === 'visible') flushDirtyPlaylists();
+        });
         supabaseClient.auth.onAuthStateChange(async (event, session) => {
-          if (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED' || event === 'INITIAL_SESSION') {
-            if (session) await this.setUserFromSession(session);
+          if (event === 'TOKEN_REFRESHED') {
+            if (session && this.state.user && localStorage.getItem('wor_playlists_dirty') === 'true') {
+              this.pushToSupabase('playlists', this.getDb('playlists'));
+            }
+          } else if (event === 'SIGNED_IN' || event === 'INITIAL_SESSION') {
+            if (session) {
+              if (!this.state.user || this.state.user.id !== session.user.id) {
+                await this.setUserFromSession(session);
+              } else if (localStorage.getItem('wor_playlists_dirty') === 'true') {
+                this.pushToSupabase('playlists', this.getDb('playlists'));
+              }
+            }
           } else if (event === 'SIGNED_OUT') {
+            this.state.isSyncedFromSupabase = false;
             this.state.user = null;
             this.updateUserUI();
           }
