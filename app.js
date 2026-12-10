@@ -2173,6 +2173,31 @@ class WatchOnRepeat {
            }
         }
         
+        // Backfill playlist video title if user added video while title was still loading
+        const playlistsDb = this.getDb('playlists');
+        if (Array.isArray(playlistsDb) && playlistsDb.length > 0) {
+          let playlistsUpdated = false;
+          playlistsDb.forEach(pl => {
+            if (Array.isArray(pl.videos)) {
+              pl.videos.forEach(v => {
+                if ((v.videoId || v.id) === id && v.platform === platform && (!v.title || v.title === 'Loading title...')) {
+                  v.title = meta.title;
+                  if (meta.thumbnail && !v.thumbnail) v.thumbnail = meta.thumbnail;
+                  pl.updatedAt = new Date().toISOString();
+                  playlistsUpdated = true;
+                }
+              });
+            }
+          });
+          if (playlistsUpdated) {
+            this.saveDb('playlists', playlistsDb);
+            if (this.state.activeNativePlaylistId && typeof this.syncActiveNativePlaylistQueue === 'function') {
+              this.syncActiveNativePlaylistQueue(this.state.activeNativePlaylistId);
+            }
+            if (this.state.activeTab === 'playlists') this.renderPlaylistsTab();
+          }
+        }
+
         // Update notes cache if needed
         const notes = this.getDb('notes');
         const vId = `${platform}_${id}`;

@@ -139,6 +139,7 @@ class PlaylistsMixin {
           pl.videos.splice(index, 0, moved);
           pl.updatedAt = new Date().toISOString();
           this.saveDb('playlists', playlists);
+          this.syncActiveNativePlaylistQueue(p.id);
           this.renderPlaylistsTab();
         };
 
@@ -652,6 +653,11 @@ class PlaylistsMixin {
       this.showToast("Playlist created!", "check-circle");
     }
     this.closePlaylistModal();
+    if (!this.state.activeNativePlaylistId && (!this.state.playlistQueue || this.state.playlistQueue.length === 0) && initialVideos.length > 0) {
+      this.state.activeNativePlaylistId = newPlaylist.id;
+      try { sessionStorage.setItem('wor_active_playlist_id', newPlaylist.id); } catch (e) { /* ignore */ }
+      this.syncActiveNativePlaylistQueue(newPlaylist.id);
+    }
     if (this.state.activeTab === 'playlists') this.renderPlaylistsTab();
   }
 
