@@ -247,6 +247,21 @@ class DatabaseMixin {
       this.state.isSyncedFromSupabase = true;
 
       if (this.state.activeTab === 'playlists') this.renderPlaylistsTab();
+      if (!this.state.activeNativePlaylistId && (!this.state.playlistQueue || this.state.playlistQueue.length === 0)) {
+        try {
+          const savedNativePlId = sessionStorage.getItem('wor_active_playlist_id');
+          if (savedNativePlId && this.state.currentVideo) {
+            const savedPl = this.getDb('playlists').find(pl => pl.id === savedNativePlId);
+            if (savedPl && Array.isArray(savedPl.videos) && savedPl.videos.some(v => (v.videoId || v.id) === this.state.currentVideo.id)) {
+              this.state.activeNativePlaylistId = savedNativePlId;
+            }
+          }
+        } catch (e) { /* ignore */ }
+      }
+      if (this.state.activeNativePlaylistId && typeof this.syncActiveNativePlaylistQueue === 'function') {
+        this.syncActiveNativePlaylistQueue(this.state.activeNativePlaylistId);
+      }
+      if (typeof this.updatePlaylistButtonUI === 'function') this.updatePlaylistButtonUI();
       if (this.state.activeTab === 'notes') this.renderNotes();
       this.updateFavoriteButtonUI();
 
@@ -256,6 +271,49 @@ class DatabaseMixin {
     } catch (err) {
       console.error("Error syncing from Supabase:", err);
       this.state.isSyncedFromSupabase = true;
+    }
+  }
+
+  async refreshPlaylistsFromCloud() {
+    if (!this.state.user || !window.supabaseClient) return;
+    const now = Date.now();
+    if (this._lastPlaylistCloudRefresh && (now - this._lastPlaylistCloudRefresh) < 3000) return;
+    this._lastPlaylistCloudRefresh = now;
+    try {
+      if (localStorage.getItem('wor_playlists_dirty') === 'true') {
+        if (this.state.isSyncedFromSupabase) {
+          await this.pushToSupabase('playlists', this.getDb('playlists'));
+        }
+        return;
+      }
+      const { data: playlists, error } = await supabaseClient.from('playlists').select('*').eq('user_id', this.state.user.id);
+      if (error || !playlists || localStorage.getItem('wor_playlists_dirty') === 'true') return;
+      const cloudPlaylists = playlists.map(p => ({
+        id: p.id, userId: p.user_id, name: p.name, videos: Array.isArray(p.videos) ? p.videos : [], isPublic: p.is_public,
+        createdAt: p.created_at, updatedAt: p.updated_at
+      }));
+      const existingAll = this.getDb('playlists');
+      const otherUsersPlaylists = Array.isArray(existingAll) ? existingAll.filter(p => p.userId && p.userId !== this.state.user.id) : [];
+      localStorage.setItem('wor_playlists', JSON.stringify([...otherUsersPlaylists, ...cloudPlaylists]));
+      if (typeof this.updatePlaylistButtonUI === 'function') this.updatePlaylistButtonUI();
+      if (this.state.activeTab === 'playlists') this.renderPlaylistsTab();
+      if (!this.state.activeNativePlaylistId && (!this.state.playlistQueue || this.state.playlistQueue.length === 0)) {
+        try {
+          const savedNativePlId = sessionStorage.getItem('wor_active_playlist_id');
+          if (savedNativePlId && this.state.currentVideo) {
+            const savedPl = this.getDb('playlists').find(pl => pl.id === savedNativePlId);
+            if (savedPl && Array.isArray(savedPl.videos) && savedPl.videos.some(v => (v.videoId || v.id) === this.state.currentVideo.id)) {
+              this.state.activeNativePlaylistId = savedNativePlId;
+            }
+          }
+        } catch (e) { /* ignore */ }
+      }
+      if (this.state.activeNativePlaylistId && typeof this.syncActiveNativePlaylistQueue === 'function') {
+        this.syncActiveNativePlaylistQueue(this.state.activeNativePlaylistId);
+      }
+      if (typeof this.updatePlaylistButtonUI === 'function') this.updatePlaylistButtonUI();
+    } catch (e) {
+      console.warn("Failed to refresh playlists from cloud:", e);
     }
   }
 
@@ -269,9 +327,9 @@ class DatabaseMixin {
           const userPlaylists = latestPlaylists.filter(p => p.userId === this.state.user.id);
 
           const runSync = async () => {
-            const { data: serverPlaylists, error: selectErr } = await supabaseClient.from('playlists').select('id, updated_at').eq('user_id', this.state.user.id);
+            const { data: serverPlaylists, error: selectErr } = await supabaseClient.from('playlists').select('id, name, videos, is_public, updated_at').eq('user_id', this.state.user.id);
             if (selectErr) return selectErr;
-            const serverMap = new Map((serverPlaylists || []).map(sp => [sp.id, sp.updated_at]));
+            const serverMap = new Map((serverPlaylists || []).map(sp => [sp.id, sp]));
 
             if (serverPlaylists) {
               const localIds = new Set(userPlaylists.map(p => p.id));
@@ -305,16 +363,22 @@ class DatabaseMixin {
               const toInsert = rows.filter(r => !serverMap.has(r.id));
               const toUpdate = rows.filter(r => {
                 if (!serverMap.has(r.id)) return false;
-                const serverUpdated = serverMap.get(r.id);
-                if (!serverUpdated) return true;
-                return new Date(r.updated_at).getTime() !== new Date(serverUpdated).getTime();
+                const sp = serverMap.get(r.id);
+                if (!sp) return true;
+                const contentChanged = r.name !== sp.name ||
+                  Boolean(r.is_public) !== Boolean(sp.is_public) ||
+                  JSON.stringify(r.videos) !== JSON.stringify(Array.isArray(sp.videos) ? sp.videos : []);
+                if (contentChanged) return true;
+                if (!sp.updated_at) return true;
+                return new Date(r.updated_at).getTime() !== new Date(sp.updated_at).getTime();
               });
               if (toInsert.length > 0) {
-                const { error: insertErr } = await supabaseClient.from('playlists').insert(toInsert);
+                const { data: insertedRows, error: insertErr } = await supabaseClient.from('playlists').insert(toInsert).select('id');
                 if (insertErr) return insertErr;
+                if (!insertedRows || insertedRows.length === 0) return new Error('Playlist insert affected 0 rows');
               }
               for (const r of toUpdate) {
-                const { error: updateErr } = await supabaseClient.from('playlists')
+                const { data: updatedRows, error: updateErr } = await supabaseClient.from('playlists')
                   .update({
                     name: r.name,
                     videos: r.videos,
@@ -322,8 +386,25 @@ class DatabaseMixin {
                     updated_at: r.updated_at
                   })
                   .eq('id', r.id)
-                  .eq('user_id', r.user_id);
-                if (updateErr) return updateErr;
+                  .eq('user_id', r.user_id)
+                  .select('id');
+                if (updateErr || !updatedRows || updatedRows.length === 0) {
+                  const { data: upsertedRows, error: upsertErr } = await supabaseClient.from('playlists')
+                    .upsert(r)
+                    .select('id');
+                  if (upsertErr || !upsertedRows || upsertedRows.length === 0) {
+                    const { error: delFallbackErr } = await supabaseClient.from('playlists')
+                      .delete()
+                      .eq('id', r.id)
+                      .eq('user_id', r.user_id);
+                    if (delFallbackErr) return upsertErr || updateErr || delFallbackErr;
+                    const { data: reInserted, error: insFallbackErr } = await supabaseClient.from('playlists')
+                      .insert([r])
+                      .select('id');
+                    if (insFallbackErr) return insFallbackErr;
+                    if (!reInserted || reInserted.length === 0) return new Error('Playlist update fallback affected 0 rows');
+                  }
+                }
               }
             }
             return null;

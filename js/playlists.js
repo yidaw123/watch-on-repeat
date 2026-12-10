@@ -257,6 +257,7 @@ class PlaylistsMixin {
               </label>
             </div>
             <div style="display: flex; gap: 4px;">
+              <button class="btn-icon-delete" style="color: var(--text-muted);" onclick="app.viewPlaylist('${this.escapeHtml(p.id)}')" title="View & Edit Videos"><i data-lucide="list"></i></button>
               <button class="btn-icon-delete" style="color: var(--text-muted);" onclick="app.renamePlaylist('${this.escapeHtml(p.id)}')" title="Rename Playlist"><i data-lucide="edit-3"></i></button>
               <button class="btn-icon-delete" onclick="app.deletePlaylist('${this.escapeHtml(p.id)}')" title="Delete Playlist"><i data-lucide="trash-2"></i></button>
             </div>
@@ -301,6 +302,7 @@ class PlaylistsMixin {
     }
     p.updatedAt = new Date().toISOString();
     this.saveDb('playlists', playlists);
+    this.syncActiveNativePlaylistQueue(id);
     this.renderPlaylistsTab();
   }
 
@@ -345,6 +347,7 @@ class PlaylistsMixin {
       }
       
       this.renderPlaylistsTab();
+      this.syncActiveNativePlaylistQueue(id);
       this.showToast("Playlist renamed", "check-circle");
     }
   }
@@ -381,6 +384,7 @@ class PlaylistsMixin {
     }
 
     this.renderPlaylistsTab();
+    this.syncActiveNativePlaylistQueue(id);
     this.showToast("Playlist deleted", "trash-2");
   }
 
@@ -393,6 +397,7 @@ class PlaylistsMixin {
     this.saveDb('playlists', playlists);
     if (typeof this.updatePlaylistButtonUI === 'function') this.updatePlaylistButtonUI();
     this.renderPlaylistsTab();
+    this.syncActiveNativePlaylistQueue(playlistId);
     this.showToast("Video removed from playlist", "check");
   }
 
@@ -705,11 +710,53 @@ class PlaylistsMixin {
     }
     
     this.closePlaylistModal();
+    this.syncActiveNativePlaylistQueue(playlistId);
     if (this.state.activeTab === 'playlists') this.renderPlaylistsTab();
+  }
+
+  syncActiveNativePlaylistQueue(playlistId) {
+    if (!playlistId || this.state.activeNativePlaylistId !== playlistId) return;
+    const playlist = this.getDb('playlists').find(pl => pl.id === playlistId);
+    if (!playlist) {
+      this.state.activeNativePlaylistId = null;
+      try { sessionStorage.removeItem('wor_active_playlist_id'); } catch (e) { /* ignore */ }
+      this.state.playlistQueue = [];
+      const playlistContainer = document.getElementById('playlist-queue-container');
+      if (playlistContainer) playlistContainer.remove();
+      const upNextList = document.getElementById('up-next-list');
+      if (upNextList) upNextList.style.display = 'flex';
+      if (typeof this.updatePlaylistSkipButtons === 'function') this.updatePlaylistSkipButtons();
+      return;
+    }
+    this.state.currentPlaylistTitle = playlist.name;
+    this.state.playlistQueue = (playlist.videos || []).map(v => ({
+      id: v.videoId || v.id,
+      platform: v.platform || 'youtube',
+      title: v.title || 'Unknown Video',
+      thumbnail: v.thumbnail || this.getThumbnailUrl(v.platform, v.videoId || v.id)
+    }));
+    if (this.state.currentVideo) {
+      const idx = this.state.playlistQueue.findIndex(v => v.id === this.state.currentVideo.id);
+      if (idx !== -1) {
+        this.state.currentPlaylistIndex = idx;
+        this.state.playlistPage = Math.floor(idx / 10) + 1;
+      } else if (this.state.currentPlaylistIndex >= this.state.playlistQueue.length) {
+        this.state.currentPlaylistIndex = Math.max(0, this.state.playlistQueue.length - 1);
+      }
+    }
+    if (this.state.playlistShuffle && typeof this.generateShuffledOrder === 'function') {
+      this.generateShuffledOrder(this.state.playlistQueue.length, this.state.currentPlaylistIndex || 0);
+    }
+    this.renderPlaylistUI();
+    if (typeof this.updatePlaylistSkipButtons === 'function') this.updatePlaylistSkipButtons();
   }
 
   playNativePlaylist(playlist, startIndex = 0) {
     if (!playlist || !playlist.videos) return;
+    app.state.activeNativePlaylistId = playlist.id || null;
+    if (playlist.id && !app.state.sharedPlaylist) {
+      try { sessionStorage.setItem('wor_active_playlist_id', playlist.id); } catch (e) { /* ignore */ }
+    }
     app.state.currentPlaylistTitle = playlist.name;
     app.state.playlistQueue = playlist.videos.map(v => ({
       id: v.videoId || v.id,
@@ -730,6 +777,10 @@ class PlaylistsMixin {
     
     if (app.state.playlistQueue.length > 0) {
       const v = app.state.playlistQueue[startIndex];
+      try {
+        const newUrl = `${window.location.href.split('?')[0]}?v=${encodeURIComponent(v.id)}&p=${encodeURIComponent(v.platform || 'youtube')}`;
+        window.history.replaceState({ v: v.id, p: v.platform || 'youtube' }, '', newUrl);
+      } catch (e) { /* ignore */ }
       app.loadVideo(v.id, v.platform);
     }
   }

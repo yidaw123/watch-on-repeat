@@ -457,7 +457,10 @@ class WatchOnRepeat {
         };
         window.addEventListener('online', flushDirtyPlaylists);
         document.addEventListener('visibilitychange', () => {
-          if (document.visibilityState === 'visible') flushDirtyPlaylists();
+          if (document.visibilityState === 'visible') {
+            flushDirtyPlaylists();
+            if (typeof this.refreshPlaylistsFromCloud === 'function') this.refreshPlaylistsFromCloud();
+          }
         });
         supabaseClient.auth.onAuthStateChange(async (event, session) => {
           if (event === 'TOKEN_REFRESHED') {
@@ -995,6 +998,8 @@ class WatchOnRepeat {
     
     // Clean up playlist state and UI so it doesn't persist over the discover tab
     this.state.playlistQueue = [];
+    this.state.activeNativePlaylistId = null;
+    try { sessionStorage.removeItem('wor_active_playlist_id'); } catch (e) { /* ignore */ }
     if (this.state.playlistMode) this.state.playlistMode.active = false;
     if (typeof this.updatePlaylistSkipButtons === 'function') this.updatePlaylistSkipButtons();
     const playlistContainer = document.getElementById('playlist-queue-container');
@@ -1703,13 +1708,26 @@ class WatchOnRepeat {
   async loadPlaylist(playlistId, startVideoId) {
     const API_KEY = 'AIzaSyCoKRvtR9t5emJrGCGD6ol-yK62zivqvnY';
     try {
+      this.state.activeNativePlaylistId = null;
+      try { sessionStorage.removeItem('wor_active_playlist_id'); } catch (e) { /* ignore */ }
       this.showToast("Fetching playlist...", "loader");
-      const res = await fetch(`https://www.googleapis.com/youtube/v3/playlistItems?part=snippet,contentDetails&maxResults=50&playlistId=${playlistId}&key=${API_KEY}`);
-      const data = await res.json();
-      
-      if (data.error) {
-        throw new Error(data.error.message);
-      }
+      let allItems = [];
+      let nextPageToken = '';
+      let pageGuard = 0;
+      do {
+        const pageParam = nextPageToken ? `&pageToken=${encodeURIComponent(nextPageToken)}` : '';
+        const res = await fetch(`https://www.googleapis.com/youtube/v3/playlistItems?part=snippet,contentDetails&maxResults=50&playlistId=${playlistId}${pageParam}&key=${API_KEY}`, { cache: 'no-store' });
+        const pageData = await res.json();
+        if (pageData.error) {
+          throw new Error(pageData.error.message);
+        }
+        if (Array.isArray(pageData.items)) {
+          allItems = allItems.concat(pageData.items);
+        }
+        nextPageToken = pageData.nextPageToken || '';
+        pageGuard++;
+      } while (nextPageToken && pageGuard < 10);
+      const data = { items: allItems };
       
       if (!data.items || data.items.length === 0) {
         this.showToast("Playlist is empty or private", "alert-circle");
@@ -1718,7 +1736,7 @@ class WatchOnRepeat {
       
       let playlistTitle = "Up Next";
       try {
-        const pRes = await fetch(`https://www.googleapis.com/youtube/v3/playlists?part=snippet&id=${playlistId}&key=${API_KEY}`);
+        const pRes = await fetch(`https://www.googleapis.com/youtube/v3/playlists?part=snippet&id=${playlistId}&key=${API_KEY}`, { cache: 'no-store' });
         const pData = await pRes.json();
         if (pData.items && pData.items.length > 0) {
           playlistTitle = pData.items[0].snippet.title;
@@ -1954,6 +1972,20 @@ class WatchOnRepeat {
     }
     
     // Sync playlist UI if this video exists in the currently loaded playlist
+    if (!this.state.activeNativePlaylistId && (!this.state.playlistQueue || this.state.playlistQueue.length === 0)) {
+      try {
+        const savedNativePlId = sessionStorage.getItem('wor_active_playlist_id');
+        if (savedNativePlId) {
+          const savedPl = this.getDb('playlists').find(pl => pl.id === savedNativePlId);
+          if (savedPl && Array.isArray(savedPl.videos) && savedPl.videos.some(v => (v.videoId || v.id) === id)) {
+            this.state.activeNativePlaylistId = savedNativePlId;
+            if (typeof this.syncActiveNativePlaylistQueue === 'function') {
+              this.syncActiveNativePlaylistQueue(savedNativePlId);
+            }
+          }
+        }
+      } catch (e) { /* ignore */ }
+    }
     if (this.state.playlistQueue && this.state.playlistQueue.length > 0) {
       const idx = this.state.playlistQueue.findIndex(v => v.id === id);
       if (idx !== -1) {
@@ -3913,6 +3945,7 @@ class WatchOnRepeat {
       this.renderFavoritesTab();
     } else if (tabId === 'playlists') {
       this.renderPlaylistsTab();
+      if (typeof this.refreshPlaylistsFromCloud === 'function') this.refreshPlaylistsFromCloud();
     } else if (tabId === 'history') {
       this.renderHistoryTab();
     } else if (tabId === 'saved-loops') {
