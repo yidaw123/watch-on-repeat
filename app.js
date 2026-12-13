@@ -455,11 +455,19 @@ class WatchOnRepeat {
             this.pushToSupabase('playlists', this.getDb('playlists'));
           }
         };
-        window.addEventListener('online', flushDirtyPlaylists);
+        const syncPlaylistsOnWake = () => {
+          if (typeof this.refreshPlaylistsFromCloud === 'function') {
+            this.refreshPlaylistsFromCloud();
+          } else {
+            flushDirtyPlaylists();
+          }
+        };
+        window.addEventListener('online', syncPlaylistsOnWake);
+        window.addEventListener('focus', syncPlaylistsOnWake);
+        window.addEventListener('pageshow', syncPlaylistsOnWake);
         document.addEventListener('visibilitychange', () => {
           if (document.visibilityState === 'visible') {
-            flushDirtyPlaylists();
-            if (typeof this.refreshPlaylistsFromCloud === 'function') this.refreshPlaylistsFromCloud();
+            syncPlaylistsOnWake();
           }
         });
         supabaseClient.auth.onAuthStateChange(async (event, session) => {
