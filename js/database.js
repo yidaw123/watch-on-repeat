@@ -119,12 +119,11 @@ class DatabaseMixin {
           createdAt: p.created_at, updatedAt: p.updated_at
         }));
         const isDirty = localStorage.getItem('wor_playlists_dirty') === 'true';
-        const needsReconcile = !localStorage.getItem('wor_playlists_reconciled_v1');
+        const needsReconcile = !localStorage.getItem('wor_playlists_reconciled_v2');
         const existingAll = safeParse(localStorage.getItem('wor_playlists') || '[]', []);
         const otherUsersPlaylists = Array.isArray(existingAll) ? existingAll.filter(p => p.userId && p.userId !== this.state.user.id) : [];
 
         if (isDirty || needsReconcile) {
-          localStorage.setItem('wor_playlists_reconciled_v1', '1');
           const deletedIds = new Set(safeParse(localStorage.getItem('wor_deleted_playlists') || '[]', []));
           const dirtyIds = new Set(safeParse(localStorage.getItem('wor_dirty_playlist_ids') || '[]', []));
           const localUserPlaylists = Array.isArray(existingAll) ? existingAll.filter(p => p.userId === this.state.user.id) : [];
@@ -155,10 +154,17 @@ class DatabaseMixin {
           if (needsPlaylistPush) {
             localStorage.setItem('wor_dirty_playlist_ids', JSON.stringify(Array.from(dirtyIds)));
             localStorage.setItem('wor_playlists_dirty', 'true');
+          } else {
+            localStorage.setItem('wor_playlists_reconciled_v2', '1');
           }
           localStorage.setItem('wor_playlists', JSON.stringify([...otherUsersPlaylists, ...Array.from(mergedMap.values())]));
         } else {
           localStorage.setItem('wor_playlists', JSON.stringify([...otherUsersPlaylists, ...cloudPlaylists]));
+        }
+        this._playlistsHydrated = true;
+        if (this.state.activeTab === 'playlists') this.renderPlaylistsTab();
+        if (needsPlaylistPush || localStorage.getItem('wor_playlists_dirty') === 'true') {
+          await this.pushToSupabase('playlists', this.getDb('playlists'));
         }
       }
       
@@ -326,17 +332,18 @@ class DatabaseMixin {
     if (this._lastPlaylistCloudRefresh && (now - this._lastPlaylistCloudRefresh) < 3000) return;
     this._lastPlaylistCloudRefresh = now;
     try {
-      const needsReconcile = !localStorage.getItem('wor_playlists_reconciled_v1');
+      const needsReconcile = !localStorage.getItem('wor_playlists_reconciled_v2');
       if (needsReconcile) {
-        localStorage.setItem('wor_playlists_reconciled_v1', '1');
         const existingLocal = this.getDb('playlists');
         const userLocal = Array.isArray(existingLocal) ? existingLocal.filter(p => p && p.id && p.userId === this.state.user.id) : [];
         if (userLocal.length > 0) {
           localStorage.setItem('wor_playlists_dirty', 'true');
+        } else {
+          localStorage.setItem('wor_playlists_reconciled_v2', '1');
         }
       }
       if (localStorage.getItem('wor_playlists_dirty') === 'true') {
-        if (this.state.isSyncedFromSupabase) {
+        if (this.state.isSyncedFromSupabase || this._playlistsHydrated) {
           await this.pushToSupabase('playlists', this.getDb('playlists'));
         }
         return;
@@ -374,7 +381,8 @@ class DatabaseMixin {
   }
 
   async pushToSupabase(key, data) {
-    if (!this.state.user || !window.supabaseClient || !this.state.isSyncedFromSupabase) return;
+    const canPushKey = this.state.isSyncedFromSupabase || (key === 'playlists' && this._playlistsHydrated);
+    if (!this.state.user || !window.supabaseClient || !canPushKey) return;
     try {
       if (key === 'playlists') {
         this._playlistPushChain = (this._playlistPushChain || Promise.resolve()).then(async () => {
@@ -542,6 +550,7 @@ class DatabaseMixin {
           }
 
           if (!syncError) {
+            localStorage.setItem('wor_playlists_reconciled_v2', '1');
             if ((this._playlistMutationEpoch || 0) === pushEpoch) {
               localStorage.removeItem('wor_playlists_dirty');
               localStorage.removeItem('wor_dirty_playlist_ids');
