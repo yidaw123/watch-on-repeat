@@ -296,8 +296,17 @@ class AuthMixin {
   }
 
   async handleLogout() {
+    if (typeof this.flushPendingAnalyticsSync === 'function') {
+      this.flushPendingAnalyticsSync();
+    }
     if (supabaseClient) await supabaseClient.auth.signOut();
     this.state.user = null;
+    this.state.isSyncedFromSupabase = false;
+    this._playlistsHydrated = false;
+    if (typeof this.clearUnscopedAccountCaches === 'function') {
+      this.clearUnscopedAccountCaches();
+    }
+    localStorage.removeItem('wor_last_user_id');
     
     this.updateUserUI();
     this.showToast("Signed out successfully.");

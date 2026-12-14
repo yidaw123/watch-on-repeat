@@ -41,8 +41,13 @@ class DatabaseMixin {
       console.warn(`Corrupted localStorage key wor_${key}, resetting.`);
       parsed = JSON.parse(defaultVal);
     }
-    if (isObjectDb && Array.isArray(parsed)) {
+    if (isObjectDb && (Array.isArray(parsed) || !parsed || typeof parsed !== 'object')) {
       parsed = {};
+    }
+    if (key === 'analytics') {
+      if (parsed.totalTime === undefined) parsed.totalTime = 0;
+      if (!parsed.weeklyTime || typeof parsed.weeklyTime !== 'object') parsed.weeklyTime = {};
+      if (!parsed.segments || typeof parsed.segments !== 'object') parsed.segments = {};
     }
     return parsed;
   }
@@ -59,6 +64,63 @@ class DatabaseMixin {
     } catch (e) {
       return fallback;
     }
+  }
+
+  _isReconciled(flagName) {
+    const uid = this.state && this.state.user ? this.state.user.id : null;
+    const lastUid = localStorage.getItem('wor_last_user_id');
+    if (uid && localStorage.getItem(`${flagName}_${uid}`) === '1') return true;
+    return (!lastUid || !uid || lastUid === uid) && localStorage.getItem(flagName) === '1';
+  }
+
+  _markReconciled(flagName) {
+    const uid = this.state && this.state.user ? this.state.user.id : null;
+    localStorage.setItem(flagName, '1');
+    if (uid) localStorage.setItem(`${flagName}_${uid}`, '1');
+  }
+
+  clearUnscopedAccountCaches() {
+    localStorage.setItem('wor_analytics', JSON.stringify({ totalTime: 0, weeklyTime: {}, segments: {} }));
+    localStorage.setItem('wor_shortcuts', JSON.stringify({}));
+    localStorage.setItem('wor_saved_loops', JSON.stringify({}));
+    localStorage.setItem('wor_playback_progress', JSON.stringify({}));
+
+    try {
+      const notesDb = this._safeParseJson(localStorage.getItem('wor_notes') || '{}', {});
+      const instancesDb = this._safeParseJson(localStorage.getItem('wor_instances') || '{}', {});
+      const cloudPlatforms = this._getCloudNotePlatforms();
+      const keptNotes = {};
+      Object.keys(notesDb).forEach(k => {
+        if (k === '__titles' || k === '__thumbnails') return;
+        const plat = k.split('_')[0];
+        if (plat === 'local') {
+          keptNotes[k] = notesDb[k];
+        } else if (!cloudPlatforms.includes(plat)) {
+          const inst = instancesDb[k];
+          if (inst && inst.userId === 'guest') {
+            keptNotes[k] = notesDb[k];
+          }
+        }
+      });
+      if (notesDb.__titles) {
+        const keptTitles = {};
+        Object.keys(notesDb.__titles).forEach(tk => {
+          if (tk.startsWith('local_')) keptTitles[tk] = notesDb.__titles[tk];
+        });
+        if (Object.keys(keptTitles).length > 0) keptNotes.__titles = keptTitles;
+      }
+      localStorage.setItem('wor_notes', JSON.stringify(keptNotes));
+    } catch (e) { /* ignore */ }
+
+    const keysToRemove = [
+      'wor_playlists_dirty', 'wor_dirty_playlist_ids', 'wor_deleted_playlists', 'wor_playlists_reconciled_v2',
+      'wor_favorites_dirty', 'wor_dirty_fav_adds', 'wor_dirty_fav_removes', 'wor_favorites_reconciled_v1',
+      'wor_instances_dirty', 'wor_dirty_instance_ids', 'wor_deleted_instances', 'wor_instances_reconciled_v1',
+      'wor_notes_dirty', 'wor_dirty_note_ids', 'wor_deleted_notes', 'wor_cleared_note_videos', 'wor_notes_reconciled_v1',
+      'wor_shortcuts_dirty', 'wor_analytics_dirty', 'wor_deleted_loop_segments', 'wor_analytics_reconciled_v1',
+      'wor_dirty_saved_loops', 'wor_history_reconciled_v1'
+    ];
+    keysToRemove.forEach(k => localStorage.removeItem(k));
   }
 
   _mergeAnalyticsData(localRaw, cloudRaw, deletedSegIdsSet) {
@@ -387,6 +449,11 @@ class DatabaseMixin {
     
     const safeParse = (raw, fallback) => this._safeParseJson(raw, fallback);
     const uid = this.state.user.id;
+    const lastUid = localStorage.getItem('wor_last_user_id');
+    if (lastUid && lastUid !== uid) {
+      this.clearUnscopedAccountCaches();
+    }
+    localStorage.setItem('wor_last_user_id', uid);
 
     try {
       let needsPlaylistPush = false;
@@ -399,7 +466,7 @@ class DatabaseMixin {
           createdAt: p.created_at, updatedAt: p.updated_at
         }));
         const isDirty = localStorage.getItem('wor_playlists_dirty') === 'true';
-        const needsReconcile = !localStorage.getItem('wor_playlists_reconciled_v2');
+        const needsReconcile = !this._isReconciled('wor_playlists_reconciled_v2');
         const existingAll = safeParse(localStorage.getItem('wor_playlists') || '[]', []);
         const otherUsersPlaylists = Array.isArray(existingAll) ? existingAll.filter(p => p.userId && p.userId !== uid) : [];
 
@@ -437,7 +504,7 @@ class DatabaseMixin {
             localStorage.setItem('wor_dirty_playlist_ids', JSON.stringify(Array.from(dirtyIds)));
             localStorage.setItem('wor_playlists_dirty', 'true');
           } else {
-            localStorage.setItem('wor_playlists_reconciled_v2', '1');
+            this._markReconciled('wor_playlists_reconciled_v2');
           }
           localStorage.setItem('wor_playlists', JSON.stringify([...otherUsersPlaylists, ...Array.from(mergedMap.values())]));
         } else {
@@ -476,7 +543,7 @@ class DatabaseMixin {
         });
 
         const existingNotes = safeParse(localStorage.getItem('wor_notes') || '{}', {});
-        const needsNotesReconcile = !localStorage.getItem('wor_notes_reconciled_v1');
+        const needsNotesReconcile = !this._isReconciled('wor_notes_reconciled_v1');
         let needsNotesPush = deletedNoteIds.size > 0 || clearedNoteVideos.size > 0;
         if (existingNotes.__titles) cloudNotes.__titles = { ...existingNotes.__titles };
         if (existingNotes.__thumbnails) cloudNotes.__thumbnails = { ...existingNotes.__thumbnails };
@@ -511,7 +578,7 @@ class DatabaseMixin {
           localStorage.setItem('wor_dirty_note_ids', JSON.stringify(Array.from(dirtyNoteIds)));
           localStorage.setItem('wor_notes_dirty', 'true');
         } else {
-          localStorage.setItem('wor_notes_reconciled_v1', '1');
+          this._markReconciled('wor_notes_reconciled_v1');
         }
 
         Object.keys(cloudNotes).forEach(k => {
@@ -533,7 +600,7 @@ class DatabaseMixin {
 
         const deletedLoopSegs = new Set(safeParse(localStorage.getItem('wor_deleted_loop_segments') || '[]', []));
         const analyticsDirty = localStorage.getItem('wor_analytics_dirty') === 'true';
-        const analyticsNeedsReconcile = !localStorage.getItem('wor_analytics_reconciled_v1');
+        const analyticsNeedsReconcile = !this._isReconciled('wor_analytics_reconciled_v1');
         if (analyticsDirty || analyticsNeedsReconcile) {
           const localAnalytics = this.getDb('analytics');
           const cloudAnalytics = (settings && settings.analytics) ? settings.analytics : {};
@@ -545,11 +612,11 @@ class DatabaseMixin {
           if (localHasData) {
             localStorage.setItem('wor_analytics_dirty', 'true');
           } else {
-            localStorage.setItem('wor_analytics_reconciled_v1', '1');
+            this._markReconciled('wor_analytics_reconciled_v1');
           }
         } else if (settings) {
           localStorage.setItem('wor_analytics', JSON.stringify(settings.analytics || { totalTime: 0, weeklyTime: {}, segments: {} }));
-          localStorage.setItem('wor_analytics_reconciled_v1', '1');
+          this._markReconciled('wor_analytics_reconciled_v1');
         }
       }
 
@@ -559,7 +626,7 @@ class DatabaseMixin {
         const localNotes = safeParse(localStorage.getItem('wor_notes') || '{}', {});
         const deletedInstIds = new Set(safeParse(localStorage.getItem('wor_deleted_instances') || '[]', []));
         const dirtyInstIds = new Set(safeParse(localStorage.getItem('wor_dirty_instance_ids') || '[]', []));
-        const needsInstReconcile = !localStorage.getItem('wor_instances_reconciled_v1');
+        const needsInstReconcile = !this._isReconciled('wor_instances_reconciled_v1');
         let notesUpdated = false;
         let needsInstPush = deletedInstIds.size > 0;
 
@@ -639,7 +706,7 @@ class DatabaseMixin {
           localStorage.setItem('wor_dirty_instance_ids', JSON.stringify(Array.from(dirtyInstIds)));
           localStorage.setItem('wor_instances_dirty', 'true');
         } else {
-          localStorage.setItem('wor_instances_reconciled_v1', '1');
+          this._markReconciled('wor_instances_reconciled_v1');
         }
         localStorage.setItem('wor_instances', JSON.stringify(nextInstances));
         if (notesUpdated) {
@@ -658,7 +725,7 @@ class DatabaseMixin {
         const existingHistory = safeParse(localStorage.getItem('wor_history') || '[]', []);
         const otherUsersHistory = Array.isArray(existingHistory) ? existingHistory.filter(h => h && h.userId !== uid) : [];
         const savedLoops = safeParse(localStorage.getItem('wor_saved_loops') || '{}', {});
-        const needsHistoryReconcile = !localStorage.getItem('wor_history_reconciled_v1');
+        const needsHistoryReconcile = !this._isReconciled('wor_history_reconciled_v1');
         if (needsHistoryReconcile && Array.isArray(existingHistory)) {
           const cloudHistMap = new Map(fullHistory.map(h => [`${h.platform}_${h.video_id}`, h]));
           const missingHistoryRows = [];
@@ -685,10 +752,10 @@ class DatabaseMixin {
             const { error: upHistErr } = await supabaseClient.from('user_history')
               .upsert(missingHistoryRows, { onConflict: 'user_id, video_id, platform' });
             if (!upHistErr) {
-              localStorage.setItem('wor_history_reconciled_v1', '1');
+              this._markReconciled('wor_history_reconciled_v1');
             }
           } else {
-            localStorage.setItem('wor_history_reconciled_v1', '1');
+            this._markReconciled('wor_history_reconciled_v1');
           }
         }
         localStorage.setItem('wor_history', JSON.stringify([...otherUsersHistory, ...localHistory]));
@@ -745,7 +812,7 @@ class DatabaseMixin {
         const otherUsersFavs = Array.isArray(existingFavs) ? existingFavs.filter(f => f && f.userId && f.userId !== uid) : [];
         const dirtyFavAdds = safeParse(localStorage.getItem('wor_dirty_fav_adds') || '{}', {});
         const dirtyFavRemoves = new Set(safeParse(localStorage.getItem('wor_dirty_fav_removes') || '[]', []));
-        const favNeedsReconcile = !localStorage.getItem('wor_favorites_reconciled_v1');
+        const favNeedsReconcile = !this._isReconciled('wor_favorites_reconciled_v1');
 
         const mergedFavMap = new Map();
         fullHistory.filter(h => h.is_favorite).forEach(h => {
@@ -796,7 +863,7 @@ class DatabaseMixin {
           localStorage.setItem('wor_dirty_fav_adds', JSON.stringify(dirtyFavAdds));
           localStorage.setItem('wor_favorites_dirty', 'true');
         } else {
-          localStorage.setItem('wor_favorites_reconciled_v1', '1');
+          this._markReconciled('wor_favorites_reconciled_v1');
         }
         localStorage.setItem('wor_favorites', JSON.stringify([...otherUsersFavs, ...Array.from(mergedFavMap.values())]));
       }
@@ -1129,14 +1196,14 @@ class DatabaseMixin {
     if (this._lastPlaylistCloudRefresh && (now - this._lastPlaylistCloudRefresh) < 3000) return;
     this._lastPlaylistCloudRefresh = now;
     try {
-      const needsReconcile = !localStorage.getItem('wor_playlists_reconciled_v2');
+      const needsReconcile = !this._isReconciled('wor_playlists_reconciled_v2');
       if (needsReconcile) {
         const existingLocal = this.getDb('playlists');
         const userLocal = Array.isArray(existingLocal) ? existingLocal.filter(p => p && p.id && p.userId === this.state.user.id) : [];
         if (userLocal.length > 0) {
           localStorage.setItem('wor_playlists_dirty', 'true');
         } else {
-          localStorage.setItem('wor_playlists_reconciled_v2', '1');
+          this._markReconciled('wor_playlists_reconciled_v2');
         }
       }
       if (localStorage.getItem('wor_playlists_dirty') === 'true') {
@@ -1214,7 +1281,7 @@ class DatabaseMixin {
               }
 
               // Pull-merge any remote playlists created/updated on another device into localStorage without bumping mutation epoch
-              const isReconciled = localStorage.getItem('wor_playlists_reconciled_v2') === '1';
+              const isReconciled = this._isReconciled('wor_playlists_reconciled_v2');
               if (isReconciled) {
                 for (let idx = userPlaylists.length - 1; idx >= 0; idx--) {
                   const lp = userPlaylists[idx];
@@ -1261,7 +1328,7 @@ class DatabaseMixin {
             }
 
             if (userPlaylists.length > 0) {
-              const isReconciled = localStorage.getItem('wor_playlists_reconciled_v2') === '1';
+              const isReconciled = this._isReconciled('wor_playlists_reconciled_v2');
               const toSafeIso = (val, fallback) => {
                 if (!val) return fallback;
                 const d = new Date(val);
@@ -1357,7 +1424,7 @@ class DatabaseMixin {
           }
 
           if (!syncError) {
-            localStorage.setItem('wor_playlists_reconciled_v2', '1');
+            this._markReconciled('wor_playlists_reconciled_v2');
             if ((this._playlistMutationEpoch || 0) === pushEpoch) {
               localStorage.removeItem('wor_playlists_dirty');
               localStorage.removeItem('wor_dirty_playlist_ids');
@@ -1407,7 +1474,7 @@ class DatabaseMixin {
             const deletedIds = new Set(this._safeParseJson(localStorage.getItem('wor_deleted_notes') || '[]', []).map(String));
             const dirtyIds = new Set(this._safeParseJson(localStorage.getItem('wor_dirty_note_ids') || '[]', []).map(String));
             const clearedVideos = new Set(this._safeParseJson(localStorage.getItem('wor_cleared_note_videos') || '[]', []));
-            const isReconciled = localStorage.getItem('wor_notes_reconciled_v1') === '1';
+            const isReconciled = this._isReconciled('wor_notes_reconciled_v1');
 
             const userNotes = [];
             for (const vId in latestNotesDb) {
@@ -1545,7 +1612,7 @@ class DatabaseMixin {
           }
 
           if (!syncErr) {
-            localStorage.setItem('wor_notes_reconciled_v1', '1');
+            this._markReconciled('wor_notes_reconciled_v1');
             if ((this._notesMutationEpoch || 0) === pushEpoch) {
               localStorage.removeItem('wor_notes_dirty');
               localStorage.removeItem('wor_dirty_note_ids');
@@ -1612,7 +1679,7 @@ class DatabaseMixin {
           }
 
           if (!syncErr) {
-            localStorage.setItem('wor_analytics_reconciled_v1', '1');
+            this._markReconciled('wor_analytics_reconciled_v1');
             if ((this._analyticsMutationEpoch || 0) === pushEpoch) {
               localStorage.removeItem('wor_analytics_dirty');
               localStorage.removeItem('wor_deleted_loop_segments');
@@ -1632,7 +1699,7 @@ class DatabaseMixin {
           const runInstancesSync = async () => {
             const deletedIds = new Set(this._safeParseJson(localStorage.getItem('wor_deleted_instances') || '[]', []));
             const dirtyIds = new Set(this._safeParseJson(localStorage.getItem('wor_dirty_instance_ids') || '[]', []));
-            const isReconciled = localStorage.getItem('wor_instances_reconciled_v1') === '1';
+            const isReconciled = this._isReconciled('wor_instances_reconciled_v1');
 
             if (deletedIds.size > 0) {
               const { error: delErr } = await supabaseClient.from('video_instances').delete().eq('user_id', uid).in('id', Array.from(deletedIds));
@@ -1752,7 +1819,7 @@ class DatabaseMixin {
           }
 
           if (!syncErr) {
-            localStorage.setItem('wor_instances_reconciled_v1', '1');
+            this._markReconciled('wor_instances_reconciled_v1');
             if ((this._instancesMutationEpoch || 0) === pushEpoch) {
               localStorage.removeItem('wor_instances_dirty');
               localStorage.removeItem('wor_dirty_instance_ids');
@@ -1773,7 +1840,7 @@ class DatabaseMixin {
           const runFavSync = async () => {
             const dirtyAdds = this._safeParseJson(localStorage.getItem('wor_dirty_fav_adds') || '{}', {});
             const dirtyRemoves = new Set(this._safeParseJson(localStorage.getItem('wor_dirty_fav_removes') || '[]', []));
-            const isReconciled = localStorage.getItem('wor_favorites_reconciled_v1') === '1';
+            const isReconciled = this._isReconciled('wor_favorites_reconciled_v1');
 
             // 1. Set is_favorite = false ONLY for explicitly removed favorites — never wipe favorites added on another device!
             for (const remKey of dirtyRemoves) {
@@ -1858,7 +1925,7 @@ class DatabaseMixin {
           }
 
           if (!syncErr) {
-            localStorage.setItem('wor_favorites_reconciled_v1', '1');
+            this._markReconciled('wor_favorites_reconciled_v1');
             if ((this._favoritesMutationEpoch || 0) === pushEpoch) {
               localStorage.removeItem('wor_favorites_dirty');
               localStorage.removeItem('wor_dirty_fav_adds');

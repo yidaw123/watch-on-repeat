@@ -64,6 +64,7 @@ class LoopsMixin {
     }
     
     if (this.updateTimelineUI) this.updateTimelineUI();
+    if (typeof this.saveLoopData === 'function') this.saveLoopData();
   }
 
   shiftLoop(direction, segIndex = null) {
@@ -128,6 +129,7 @@ class LoopsMixin {
     this.seekToTime(newStart);
     
     if (this.updateTimelineUI) this.updateTimelineUI();
+    if (typeof this.saveLoopData === 'function') this.saveLoopData();
   }
 
   scaleLoop(multiplier, segIndex = null) {
@@ -177,6 +179,7 @@ class LoopsMixin {
     this.elements.abEnd.value = this.formatTime(newEnd);
     
     if (this.updateTimelineUI) this.updateTimelineUI();
+    if (typeof this.saveLoopData === 'function') this.saveLoopData();
   }
 
   toggleAutoTempo(e) {
@@ -235,7 +238,7 @@ class LoopsMixin {
     if (!this.state.abLoop.multiSegments || this.state.abLoop.multiSegments.length === 0) {
       this.state.abLoop.multiSegments = [{ start: null, end: null }];
     }
-    const segments = this.state.isMultiSegment ? this.state.abLoop.multiSegments : [{ start: this.state.abLoop.start !== null ? this.state.abLoop.start : 0, end: this.state.abLoop.end !== null ? this.state.abLoop.end : (this.state.currentVideoDuration || 0) }];
+    const segments = this.state.isMultiSegment ? this.state.abLoop.multiSegments : [{ start: this.state.abLoop.start !== null ? this.state.abLoop.start : 0, end: this.state.abLoop.end !== null ? this.state.abLoop.end : (this.state.currentVideoDuration || 0), speed: this.state.playbackRate || 1.0 }];
     const validSegmentsCount = segments.filter(seg => seg.start !== null && seg.end !== null).length;
     
     if (validSegmentsCount === 0) {
