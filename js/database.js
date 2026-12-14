@@ -476,6 +476,8 @@ class DatabaseMixin {
         });
 
         const existingNotes = safeParse(localStorage.getItem('wor_notes') || '{}', {});
+        const needsNotesReconcile = !localStorage.getItem('wor_notes_reconciled_v1');
+        let needsNotesPush = deletedNoteIds.size > 0 || clearedNoteVideos.size > 0;
         if (existingNotes.__titles) cloudNotes.__titles = { ...existingNotes.__titles };
         if (existingNotes.__thumbnails) cloudNotes.__thumbnails = { ...existingNotes.__thumbnails };
 
@@ -485,17 +487,31 @@ class DatabaseMixin {
           if (!validNotePlatforms.includes(plat)) {
             // Preserve session UUID notes and local-file notes
             cloudNotes[key] = existingNotes[key];
-          } else if (dirtyNoteIds.size > 0 && Array.isArray(existingNotes[key])) {
+          } else if ((dirtyNoteIds.size > 0 || needsNotesReconcile) && Array.isArray(existingNotes[key])) {
             existingNotes[key].forEach(ln => {
               if (!ln || !ln.id || deletedNoteIds.has(String(ln.id))) return;
-              if (dirtyNoteIds.has(String(ln.id))) {
+              const lid = String(ln.id);
+              const existingIdx = (cloudNotes[key] || []).findIndex(cn => String(cn.id) === lid);
+              if (dirtyNoteIds.has(lid)) {
                 if (!cloudNotes[key]) cloudNotes[key] = [];
-                const idx = cloudNotes[key].findIndex(cn => String(cn.id) === String(ln.id));
-                if (idx !== -1) cloudNotes[key][idx] = ln;
+                if (existingIdx !== -1) cloudNotes[key][existingIdx] = ln;
                 else cloudNotes[key].push(ln);
+                needsNotesPush = true;
+              } else if (needsNotesReconcile && existingIdx === -1 && (!ln.userId || ln.userId === uid)) {
+                if (!cloudNotes[key]) cloudNotes[key] = [];
+                cloudNotes[key].push(ln);
+                dirtyNoteIds.add(lid);
+                needsNotesPush = true;
               }
             });
           }
+        }
+
+        if (needsNotesPush) {
+          localStorage.setItem('wor_dirty_note_ids', JSON.stringify(Array.from(dirtyNoteIds)));
+          localStorage.setItem('wor_notes_dirty', 'true');
+        } else {
+          localStorage.setItem('wor_notes_reconciled_v1', '1');
         }
 
         Object.keys(cloudNotes).forEach(k => {
@@ -641,6 +657,40 @@ class DatabaseMixin {
         
         const existingHistory = safeParse(localStorage.getItem('wor_history') || '[]', []);
         const otherUsersHistory = Array.isArray(existingHistory) ? existingHistory.filter(h => h && h.userId !== uid) : [];
+        const savedLoops = safeParse(localStorage.getItem('wor_saved_loops') || '{}', {});
+        const needsHistoryReconcile = !localStorage.getItem('wor_history_reconciled_v1');
+        if (needsHistoryReconcile && Array.isArray(existingHistory)) {
+          const cloudHistMap = new Map(fullHistory.map(h => [`${h.platform}_${h.video_id}`, h]));
+          const missingHistoryRows = [];
+          existingHistory.forEach(lh => {
+            if (!lh || lh.userId !== uid || !lh.videoId || !lh.platform || lh.platform === 'local' || !lh.lastPlayed) return;
+            const hk = `${lh.platform}_${lh.videoId}`;
+            const ch = cloudHistMap.get(hk);
+            if (!ch || !ch.last_played) {
+              if (!ch) localHistory.push(lh);
+              const row = {
+                user_id: uid,
+                video_id: lh.videoId,
+                platform: lh.platform,
+                title: lh.title || 'Unknown Video',
+                last_played: lh.lastPlayed
+              };
+              if (savedLoops[lh.videoId] && (!ch || !ch.saved_loop_data)) {
+                row.saved_loop_data = savedLoops[lh.videoId];
+              }
+              missingHistoryRows.push(row);
+            }
+          });
+          if (missingHistoryRows.length > 0) {
+            const { error: upHistErr } = await supabaseClient.from('user_history')
+              .upsert(missingHistoryRows, { onConflict: 'user_id, video_id, platform' });
+            if (!upHistErr) {
+              localStorage.setItem('wor_history_reconciled_v1', '1');
+            }
+          } else {
+            localStorage.setItem('wor_history_reconciled_v1', '1');
+          }
+        }
         localStorage.setItem('wor_history', JSON.stringify([...otherUsersHistory, ...localHistory]));
         
         const progressDb = safeParse(localStorage.getItem('wor_playback_progress') || '{}', {});
@@ -649,7 +699,6 @@ class DatabaseMixin {
         let progressUpdated = false;
         let notesUpdatedFromHistory = false;
 
-        const savedLoops = safeParse(localStorage.getItem('wor_saved_loops') || '{}', {});
         let loopsUpdated = false;
         fullHistory.forEach(h => {
           if (h.saved_loop_data && !dirtySavedLoops[h.video_id]) {
