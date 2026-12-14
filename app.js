@@ -455,25 +455,35 @@ class WatchOnRepeat {
             this.pushToSupabase('playlists', this.getDb('playlists'));
           }
         };
-        const syncPlaylistsOnWake = () => {
-          if (typeof this.refreshPlaylistsFromCloud === 'function') {
+        const syncDataOnWake = () => {
+          if (typeof this.refreshActiveDataFromCloud === 'function') {
+            this.refreshActiveDataFromCloud();
+          } else if (typeof this.refreshPlaylistsFromCloud === 'function') {
             this.refreshPlaylistsFromCloud();
           } else {
             flushDirtyPlaylists();
           }
         };
-        window.addEventListener('online', syncPlaylistsOnWake);
-        window.addEventListener('focus', syncPlaylistsOnWake);
-        window.addEventListener('pageshow', syncPlaylistsOnWake);
+        const flushOnHide = () => {
+          if (typeof this.flushPendingAnalyticsSync === 'function') {
+            this.flushPendingAnalyticsSync();
+          }
+        };
+        window.addEventListener('online', syncDataOnWake);
+        window.addEventListener('focus', syncDataOnWake);
+        window.addEventListener('pageshow', syncDataOnWake);
+        window.addEventListener('pagehide', flushOnHide);
         document.addEventListener('visibilitychange', () => {
           if (document.visibilityState === 'visible') {
-            syncPlaylistsOnWake();
+            syncDataOnWake();
+          } else if (document.visibilityState === 'hidden') {
+            flushOnHide();
           }
         });
         supabaseClient.auth.onAuthStateChange(async (event, session) => {
           if (event === 'TOKEN_REFRESHED') {
-            if (session && this.state.user && localStorage.getItem('wor_playlists_dirty') === 'true') {
-              this.pushToSupabase('playlists', this.getDb('playlists'));
+            if (session && this.state.user) {
+              syncDataOnWake();
             }
           } else if (event === 'SIGNED_IN' || event === 'INITIAL_SESSION') {
             if (session) {
@@ -2062,6 +2072,9 @@ class WatchOnRepeat {
                  this.updatePlayPauseUI(); // Restore normal state text
               }
               this.state.historyLoaded = true;
+              if (typeof this.flushDirtySavedLoops === 'function') {
+                this.flushDirtySavedLoops();
+              }
               if (data) {
                 this.state.currentLifetimeLoops = data.loops_count || 0;
                 const historyDb = this.getDb('history');
@@ -2181,6 +2194,34 @@ class WatchOnRepeat {
            }
         }
         
+        if (this.state.user && window.supabaseClient && platform !== 'local') {
+          supabaseClient.from('user_history').upsert({
+            user_id: this.state.user.id,
+            video_id: id,
+            platform: platform,
+            title: meta.title,
+            last_played: new Date().toISOString()
+          }, { onConflict: 'user_id, video_id, platform' }).then(({ error }) => {
+            if (error && typeof DEBUG_MODE !== 'undefined' && DEBUG_MODE) console.error("History title sync error:", error);
+          });
+        }
+
+        // Backfill favorites title if user favorited video while title was still loading
+        const favsDb = this.getDb('favorites');
+        if (Array.isArray(favsDb) && favsDb.length > 0) {
+          let favsUpdated = false;
+          favsDb.forEach(f => {
+            if ((f.videoId || f.id) === id && f.platform === platform && (!f.title || f.title === 'Loading title...')) {
+              f.title = meta.title;
+              favsUpdated = true;
+            }
+          });
+          if (favsUpdated) {
+            this.saveDb('favorites', favsDb);
+            if (this.state.activeTab === 'favorites') this.renderFavoritesTab();
+          }
+        }
+
         // Backfill playlist video title if user added video while title was still loading
         const playlistsDb = this.getDb('playlists');
         if (Array.isArray(playlistsDb) && playlistsDb.length > 0) {
@@ -2411,22 +2452,42 @@ class WatchOnRepeat {
       multiSegments: this.state.abLoop.multiSegments || [],
       enabled: this.state.abLoop.active,
       isMultiSegment: this.state.isMultiSegment || false,
-      playbackRate: this.state.playbackRate || 1
+      playbackRate: this.state.playbackRate || 1,
+      updatedAt: Date.now()
     };
     
     localStorage.setItem('wor_saved_loops', JSON.stringify(savedLoops));
 
-    if (this.state.user && window.supabaseClient && this.state.historyLoaded) {
+    const loopPlatform = this.state.currentVideo.platform || this.state.currentPlatform;
+    if (this.state.user && loopPlatform && loopPlatform !== 'local') {
+      const dirtySavedLoops = safeJSONParse(localStorage.getItem('wor_dirty_saved_loops') || '{}', {});
+      dirtySavedLoops[id] = {
+        platform: loopPlatform,
+        title: this.state.currentVideo.title || '',
+        updatedAt: savedLoops[id].updatedAt
+      };
+      localStorage.setItem('wor_dirty_saved_loops', JSON.stringify(dirtySavedLoops));
+    }
+    if (this.state.user && window.supabaseClient && (this.state.historyLoaded || this.state.isSyncedFromSupabase) && loopPlatform !== 'local') {
       supabaseClient.from('user_history').upsert({
         user_id: this.state.user.id,
         video_id: id,
         platform: this.state.currentVideo.platform || this.state.currentPlatform,
         title: this.state.currentVideo.title || '',
-        loops_count: this.state.currentLifetimeLoops || 0,
+        ...(this.state.historyLoaded ? { loops_count: this.state.currentLifetimeLoops || 0 } : {}),
         saved_loop_data: savedLoops[id],
         last_played: new Date().toISOString()
       }, { onConflict: 'user_id, video_id, platform' }).then(({ error }) => {
-        if (error && DEBUG_MODE) console.error("Loop Data Sync Error:", error);
+        if (error) {
+          if (DEBUG_MODE) console.error("Loop Data Sync Error:", error);
+        } else {
+          const latestDirty = safeJSONParse(localStorage.getItem('wor_dirty_saved_loops') || '{}', {});
+          if (latestDirty[id] && latestDirty[id].updatedAt === savedLoops[id].updatedAt) {
+            delete latestDirty[id];
+            if (Object.keys(latestDirty).length === 0) localStorage.removeItem('wor_dirty_saved_loops');
+            else localStorage.setItem('wor_dirty_saved_loops', JSON.stringify(latestDirty));
+          }
+        }
       });
     }
   }
@@ -3702,6 +3763,17 @@ class WatchOnRepeat {
           ts: Date.now()
         };
         this.saveDb('playback_progress', progressDb);
+        if (this.state.user && window.supabaseClient && this.state.currentPlatform !== 'local' && this.state.loopSeconds > 0 && this.state.loopSeconds % 30 === 0) {
+          supabaseClient.from('user_history')
+            .update({
+              last_timestamp: Math.floor(t),
+              duration: Math.floor(this.state.currentVideoDuration)
+            })
+            .eq('user_id', this.state.user.id)
+            .eq('video_id', this.state.currentVideo.id)
+            .eq('platform', this.state.currentPlatform)
+            .then(() => {});
+        }
       }
     } catch (e) {
       if (typeof DEBUG_MODE !== 'undefined' && DEBUG_MODE) console.warn("Failed to track playback progress:", e);
@@ -3742,6 +3814,43 @@ class WatchOnRepeat {
         lastPlayed: new Date().toISOString(),
         timestamp: Date.now()
       });
+    }
+
+    if (this.state.user && window.supabaseClient && platform && platform !== 'local') {
+      const nowIso = new Date().toISOString();
+      const uid = this.state.user.id;
+      if (title && title !== 'Loading title...') {
+        supabaseClient.from('user_history').upsert({
+          user_id: uid,
+          video_id: videoId,
+          platform: platform,
+          title: title,
+          last_played: nowIso
+        }, { onConflict: 'user_id, video_id, platform' }).then(() => {
+          if (this.state.activeTab === 'history') this.renderHistoryTab();
+        });
+      } else {
+        supabaseClient.from('user_history')
+          .update({ last_played: nowIso })
+          .eq('user_id', uid)
+          .eq('video_id', videoId)
+          .eq('platform', platform)
+          .select('video_id')
+          .then(({ data }) => {
+            if (!data || data.length === 0) {
+              return supabaseClient.from('user_history').upsert({
+                user_id: uid,
+                video_id: videoId,
+                platform: platform,
+                title: title || 'Loading title...',
+                last_played: nowIso
+              }, { onConflict: 'user_id, video_id, platform' });
+            }
+          })
+          .then(() => {
+            if (this.state.activeTab === 'history') this.renderHistoryTab();
+          });
+      }
     }
 
     // Sort history newest first
@@ -3976,21 +4085,27 @@ class WatchOnRepeat {
       this.renderDiscoverTab();
     } else if (tabId === 'favorites') {
       this.renderFavoritesTab();
+      if (typeof this.refreshFavoritesFromCloud === 'function') this.refreshFavoritesFromCloud();
     } else if (tabId === 'playlists') {
       this.renderPlaylistsTab();
       if (typeof this.refreshPlaylistsFromCloud === 'function') this.refreshPlaylistsFromCloud();
     } else if (tabId === 'history') {
       this.renderHistoryTab();
     } else if (tabId === 'saved-loops') {
+      if (typeof this.refreshSettingsFromCloud === 'function') this.refreshSettingsFromCloud();
       this.renderSavedLoopsTab();
     } else if (tabId === 'saved-sessions') {
+      if (typeof this.refreshInstancesFromCloud === 'function') this.refreshInstancesFromCloud();
       this.renderSavedSessionsTab();
     } else if (tabId === 'notes') {
       this.renderSavedNotesTab();
+      if (typeof this.refreshInstancesFromCloud === 'function') this.refreshInstancesFromCloud();
+      if (typeof this.refreshNotesFromCloud === 'function') this.refreshNotesFromCloud();
     } else if (tabId === 'trends') {
       this.renderTrendsTab();
     } else if (tabId === 'analytics') {
       this.renderAnalyticsTab();
+      if (typeof this.refreshSettingsFromCloud === 'function') this.refreshSettingsFromCloud();
     } else if (tabId === 'recorded-audio') {
       if (typeof this.renderRecordedAudioTab === 'function') this.renderRecordedAudioTab();
     }
@@ -4001,8 +4116,9 @@ class WatchOnRepeat {
     }
 
     renderSavedNotesTab() {
-    if (this.notesManager) {
-      this.notesManager.renderActiveNotesSummary(this.getDb('notes'), this.state.currentVideo ? this.state.currentVideo.id : null);
+    if (typeof this.renderActiveNotesSummary === 'function') {
+      const currentVId = this.state.currentInstanceId || (this.state.currentVideo ? `${this.state.currentPlatform}_${this.state.currentVideo.id}` : null);
+      this.renderActiveNotesSummary(this.getDb('notes'), currentVId);
     }
   }
 
@@ -5798,8 +5914,15 @@ class WatchOnRepeat {
     
     // Check if lucide icons are available
     if (this.state.isPlaying) {
+      this._wasPlayingForAnalyticsFlush = true;
       playBtn.innerHTML = '<i data-lucide="pause"></i>';
     } else {
+      if (this._wasPlayingForAnalyticsFlush) {
+        this._wasPlayingForAnalyticsFlush = false;
+        if (typeof this.flushPendingAnalyticsSync === 'function') {
+          this.flushPendingAnalyticsSync();
+        }
+      }
       playBtn.innerHTML = '<i data-lucide="play"></i>';
     }
     
@@ -6902,6 +7025,7 @@ class WatchOnRepeat {
     
     if (newName !== null && newName.trim() !== '') {
       seg.name = newName.trim();
+      seg.editedAt = Date.now();
       seg.isCustom = true;
       this.saveDb('analytics', db);
       this.renderSavedLoopsTab();
@@ -6944,7 +7068,8 @@ class WatchOnRepeat {
     if (!listEl) return;
 
     const localInstances = safeJSONParse(localStorage.getItem('wor_instances') || '{}', {});
-    let sessions = Object.values(localInstances);
+    const mySessionUserId = this.state.user ? this.state.user.id : 'guest';
+    let sessions = Object.values(localInstances).filter(s => s && (!s.userId || s.userId === mySessionUserId));
     
     const sortVal = document.getElementById('sessions-sort') ? document.getElementById('sessions-sort').value : 'recent_add';
     if (sortVal === 'alpha') {
@@ -7042,6 +7167,8 @@ class WatchOnRepeat {
     if (newName !== null && newName.trim() !== '') {
       sess.title = newName.trim();
       sess.updatedAt = new Date().toISOString();
+      this.saveDb('instances', localInstances);
+      sess.updatedAt = new Date().toISOString();
       localStorage.setItem('wor_instances', JSON.stringify(localInstances));
       
       if (window.supabaseClient && this.state.user) {
@@ -7072,6 +7199,14 @@ class WatchOnRepeat {
     const localInstances = safeJSONParse(localStorage.getItem('wor_instances') || '{}', {});
     if (localInstances[sessionId]) {
       delete localInstances[sessionId];
+      this.saveDb('instances', localInstances);
+      try {
+        const notesDb = this.getDb('notes');
+        if (notesDb[sessionId]) {
+          delete notesDb[sessionId];
+          localStorage.setItem('wor_notes', JSON.stringify(notesDb));
+        }
+      } catch (e) { /* ignore */ }
       localStorage.setItem('wor_instances', JSON.stringify(localInstances));
       
       // Explicitly delete from Supabase so it's not orphaned

@@ -47,15 +47,123 @@ class DatabaseMixin {
     return parsed;
   }
 
-  saveDb(key, data) {
+  _getCloudNotePlatforms() {
+    return ['youtube', 'vimeo', 'dailymotion', 'soundcloud', 'twitch', 'facebook', 'mixcloud', 'wistia', 'loom', 'html5'];
+  }
+
+  _safeParseJson(raw, fallback) {
     try {
+      if (raw === null || raw === undefined || raw === '') return fallback;
+      const parsed = JSON.parse(raw);
+      return parsed !== null && parsed !== undefined ? parsed : fallback;
+    } catch (e) {
+      return fallback;
+    }
+  }
+
+  _mergeAnalyticsData(localRaw, cloudRaw, deletedSegIdsSet) {
+    const local = (localRaw && typeof localRaw === 'object' && !Array.isArray(localRaw)) ? localRaw : {};
+    const cloud = (cloudRaw && typeof cloudRaw === 'object' && !Array.isArray(cloudRaw)) ? cloudRaw : {};
+    const deletedSegs = deletedSegIdsSet instanceof Set ? deletedSegIdsSet : new Set();
+
+    const merged = {
+      totalTime: Math.max(Number(local.totalTime) || 0, Number(cloud.totalTime) || 0),
+      weeklyTime: {},
+      platforms: {},
+      segments: {}
+    };
+
+    if (local.totalLoops !== undefined || cloud.totalLoops !== undefined) {
+      merged.totalLoops = Math.max(Number(local.totalLoops) || 0, Number(cloud.totalLoops) || 0);
+    }
+    if (local.bestStreak !== undefined || cloud.bestStreak !== undefined) {
+      merged.bestStreak = Math.max(Number(local.bestStreak) || 0, Number(cloud.bestStreak) || 0);
+    }
+
+    const localLP = typeof local.lastPracticed === 'string' ? local.lastPracticed : '';
+    const cloudLP = typeof cloud.lastPracticed === 'string' ? cloud.lastPracticed : '';
+    if (localLP || cloudLP) {
+      if (localLP > cloudLP) {
+        merged.lastPracticed = localLP;
+        merged.currentStreak = Number(local.currentStreak) || 1;
+      } else if (cloudLP > localLP) {
+        merged.lastPracticed = cloudLP;
+        merged.currentStreak = Number(cloud.currentStreak) || 1;
+      } else {
+        merged.lastPracticed = localLP;
+        merged.currentStreak = Math.max(Number(local.currentStreak) || 0, Number(cloud.currentStreak) || 0);
+      }
+      merged.bestStreak = Math.max(merged.bestStreak || 0, merged.currentStreak || 0);
+    }
+
+    const allWeeks = new Set([
+      ...Object.keys((cloud.weeklyTime && typeof cloud.weeklyTime === 'object') ? cloud.weeklyTime : {}),
+      ...Object.keys((local.weeklyTime && typeof local.weeklyTime === 'object') ? local.weeklyTime : {})
+    ]);
+    allWeeks.forEach(w => {
+      merged.weeklyTime[w] = Math.max(
+        Number(local.weeklyTime && local.weeklyTime[w]) || 0,
+        Number(cloud.weeklyTime && cloud.weeklyTime[w]) || 0
+      );
+    });
+
+    const allPlats = new Set([
+      ...Object.keys((cloud.platforms && typeof cloud.platforms === 'object') ? cloud.platforms : {}),
+      ...Object.keys((local.platforms && typeof local.platforms === 'object') ? local.platforms : {})
+    ]);
+    allPlats.forEach(p => {
+      merged.platforms[p] = Math.max(
+        Number(local.platforms && local.platforms[p]) || 0,
+        Number(cloud.platforms && cloud.platforms[p]) || 0
+      );
+    });
+
+    const cloudSegs = (cloud.segments && typeof cloud.segments === 'object') ? cloud.segments : {};
+    const localSegs = (local.segments && typeof local.segments === 'object') ? local.segments : {};
+    const allSegKeys = new Set([...Object.keys(cloudSegs), ...Object.keys(localSegs)]);
+    allSegKeys.forEach(k => {
+      if (deletedSegs.has(k)) return;
+      const cSeg = cloudSegs[k];
+      const lSeg = localSegs[k];
+      if (cSeg && !lSeg) {
+        merged.segments[k] = { ...cSeg };
+      } else if (lSeg && !cSeg) {
+        merged.segments[k] = { ...lSeg };
+      } else if (lSeg && cSeg) {
+        const lTs = Number(lSeg.editedAt || lSeg.savedAt || 0);
+        const cTs = Number(cSeg.editedAt || cSeg.savedAt || 0);
+        const winner = lTs >= cTs ? lSeg : cSeg;
+        const loser = lTs >= cTs ? cSeg : lSeg;
+        const combined = {
+          ...loser,
+          ...winner,
+          loops: Math.max(Number(lSeg.loops) || 0, Number(cSeg.loops) || 0)
+        };
+        if (!combined.name && loser.name) {
+          combined.name = loser.name;
+          combined.isCustom = Boolean(loser.isCustom);
+          combined.savedAt = combined.savedAt || loser.savedAt;
+          combined.editedAt = Math.max(lTs, cTs);
+        }
+        merged.segments[k] = combined;
+      }
+    });
+
+    return merged;
+  }
+
+  saveDb(key, data, options = {}) {
+    let namedSegmentsChanged = false;
+    try {
+      const uid = this.state && this.state.user ? this.state.user.id : null;
+
       if (key === 'playlists' && Array.isArray(data)) {
         this._playlistMutationEpoch = (this._playlistMutationEpoch || 0) + 1;
         try {
-          const prevList = JSON.parse(localStorage.getItem('wor_playlists') || '[]');
+          const prevList = this._safeParseJson(localStorage.getItem('wor_playlists'), []);
           const prevMap = new Map(Array.isArray(prevList) ? prevList.map(p => [p.id, JSON.stringify(p)]) : []);
-          const dirtyIds = new Set(JSON.parse(localStorage.getItem('wor_dirty_playlist_ids') || '[]'));
-          const deletedIds = new Set(JSON.parse(localStorage.getItem('wor_deleted_playlists') || '[]'));
+          const dirtyIds = new Set(this._safeParseJson(localStorage.getItem('wor_dirty_playlist_ids'), []));
+          const deletedIds = new Set(this._safeParseJson(localStorage.getItem('wor_deleted_playlists'), []));
           const nextIds = new Set();
           data.forEach(p => {
             if (!p || !p.id) return;
@@ -67,7 +175,7 @@ class DatabaseMixin {
           });
           if (Array.isArray(prevList)) {
             prevList.forEach(p => {
-              if (p && p.id && !nextIds.has(p.id) && (!this.state.user || p.userId === this.state.user.id)) {
+              if (p && p.id && !nextIds.has(p.id) && (!uid || p.userId === uid)) {
                 deletedIds.add(p.id);
                 dirtyIds.delete(p.id);
               }
@@ -76,7 +184,177 @@ class DatabaseMixin {
           localStorage.setItem('wor_dirty_playlist_ids', JSON.stringify(Array.from(dirtyIds)));
           localStorage.setItem('wor_deleted_playlists', JSON.stringify(Array.from(deletedIds)));
         } catch (trackErr) { /* ignore storage parse issues */ }
+      } else if (key === 'favorites' && Array.isArray(data)) {
+        this._favoritesMutationEpoch = (this._favoritesMutationEpoch || 0) + 1;
+        try {
+          const prevFavs = this._safeParseJson(localStorage.getItem('wor_favorites'), []);
+          const dirtyAdds = this._safeParseJson(localStorage.getItem('wor_dirty_fav_adds'), {});
+          const dirtyRemoves = new Set(this._safeParseJson(localStorage.getItem('wor_dirty_fav_removes'), []));
+          const toFavKey = (f) => {
+            if (!f || !f.platform || f.platform === 'local') return null;
+            const vid = f.videoId || f.id;
+            if (!vid || String(vid).startsWith('fav_')) return null;
+            if (uid && f.userId && f.userId !== uid) return null;
+            return `${f.platform}_${vid}`;
+          };
+          const prevMap = new Map();
+          if (Array.isArray(prevFavs)) {
+            prevFavs.forEach(f => {
+              const k = toFavKey(f);
+              if (k) prevMap.set(k, f);
+            });
+          }
+          const nextMap = new Map();
+          data.forEach(f => {
+            const k = toFavKey(f);
+            if (!k) return;
+            nextMap.set(k, f);
+            const prevF = prevMap.get(k);
+            if (!prevF || (f.title && f.title !== 'Loading title...' && prevF.title !== f.title)) {
+              dirtyAdds[k] = {
+                videoId: f.videoId || f.id,
+                platform: f.platform,
+                title: f.title || 'Unknown Video',
+                timestamp: f.timestamp || new Date().toISOString()
+              };
+              dirtyRemoves.delete(k);
+            }
+          });
+          prevMap.forEach((_, k) => {
+            if (!nextMap.has(k)) {
+              dirtyRemoves.add(k);
+              delete dirtyAdds[k];
+            }
+          });
+          localStorage.setItem('wor_dirty_fav_adds', JSON.stringify(dirtyAdds));
+          localStorage.setItem('wor_deleted_favs_v1', '1');
+          localStorage.setItem('wor_dirty_fav_removes', JSON.stringify(Array.from(dirtyRemoves)));
+          if (Object.keys(dirtyAdds).length > 0 || dirtyRemoves.size > 0) {
+            localStorage.setItem('wor_favorites_dirty', 'true');
+          }
+        } catch (trackErr) { /* ignore */ }
+      } else if (key === 'instances' && data && typeof data === 'object' && !Array.isArray(data)) {
+        this._instancesMutationEpoch = (this._instancesMutationEpoch || 0) + 1;
+        try {
+          const prevInst = this._safeParseJson(localStorage.getItem('wor_instances'), {});
+          const dirtyIds = new Set(this._safeParseJson(localStorage.getItem('wor_dirty_instance_ids'), []));
+          const deletedIds = new Set(this._safeParseJson(localStorage.getItem('wor_deleted_instances'), []));
+          const isOwned = (inst) => inst && (!inst.userId || (uid ? inst.userId === uid : inst.userId === 'guest'));
+          Object.keys(data).forEach(id => {
+            const inst = data[id];
+            if (!isOwned(inst)) return;
+            deletedIds.delete(id);
+            if (!prevInst[id] || JSON.stringify(prevInst[id]) !== JSON.stringify(inst)) {
+              dirtyIds.add(id);
+            }
+          });
+          if (prevInst && typeof prevInst === 'object') {
+            Object.keys(prevInst).forEach(id => {
+              if (!data[id] && isOwned(prevInst[id])) {
+                deletedIds.add(id);
+                dirtyIds.delete(id);
+              }
+            });
+          }
+          localStorage.setItem('wor_dirty_instance_ids', JSON.stringify(Array.from(dirtyIds)));
+          localStorage.setItem('wor_deleted_instances', JSON.stringify(Array.from(deletedIds)));
+          if (dirtyIds.size > 0 || deletedIds.size > 0) {
+            localStorage.setItem('wor_instances_dirty', 'true');
+          }
+        } catch (trackErr) { /* ignore */ }
+      } else if (key === 'notes' && data && typeof data === 'object' && !Array.isArray(data)) {
+        this._notesMutationEpoch = (this._notesMutationEpoch || 0) + 1;
+        try {
+          const cloudPlatforms = this._getCloudNotePlatforms();
+          const prevNotesDb = this._safeParseJson(localStorage.getItem('wor_notes'), {});
+          const dirtyIds = new Set(this._safeParseJson(localStorage.getItem('wor_dirty_note_ids'), []));
+          const deletedIds = new Set(this._safeParseJson(localStorage.getItem('wor_deleted_notes'), []));
+          const clearedVideos = new Set(this._safeParseJson(localStorage.getItem('wor_cleared_note_videos'), []));
+
+          const extractCloudNotes = (dbObj) => {
+            const noteMap = new Map();
+            const activeVids = new Set();
+            if (!dbObj || typeof dbObj !== 'object') return { noteMap, activeVids };
+            Object.keys(dbObj).forEach(vId => {
+              if (vId === '__titles' || vId === '__thumbnails') return;
+              const plat = vId.split('_')[0];
+              if (!cloudPlatforms.includes(plat)) return;
+              const arr = dbObj[vId];
+              if (!Array.isArray(arr) || arr.length === 0) return;
+              activeVids.add(vId);
+              arr.forEach(n => {
+                if (!n || !n.id) return;
+                if (uid && n.userId && n.userId !== uid) return;
+                noteMap.set(String(n.id), JSON.stringify({ vId, text: n.text, time: n.time !== undefined ? n.time : n.timestamp, transcript: n.transcript || null }));
+              });
+            });
+            return { noteMap, activeVids };
+          };
+
+          const prevInfo = extractCloudNotes(prevNotesDb);
+          const nextInfo = extractCloudNotes(data);
+
+          nextInfo.activeVids.forEach(vId => clearedVideos.delete(vId));
+          prevInfo.activeVids.forEach(vId => {
+            if (!nextInfo.activeVids.has(vId)) clearedVideos.add(vId);
+          });
+
+          nextInfo.noteMap.forEach((jsonStr, noteId) => {
+            deletedIds.delete(noteId);
+            if (!prevInfo.noteMap.has(noteId) || prevInfo.noteMap.get(noteId) !== jsonStr) {
+              dirtyIds.add(noteId);
+            }
+          });
+          prevInfo.noteMap.forEach((_, noteId) => {
+            if (!nextInfo.noteMap.has(noteId)) {
+              deletedIds.add(noteId);
+              dirtyIds.delete(noteId);
+            }
+          });
+
+          localStorage.setItem('wor_dirty_note_ids', JSON.stringify(Array.from(dirtyIds)));
+          localStorage.setItem('wor_deleted_notes', JSON.stringify(Array.from(deletedIds)));
+          localStorage.setItem('wor_cleared_note_videos', JSON.stringify(Array.from(clearedVideos)));
+          if (dirtyIds.size > 0 || deletedIds.size > 0 || clearedVideos.size > 0) {
+            localStorage.setItem('wor_notes_dirty', 'true');
+          }
+        } catch (trackErr) { /* ignore */ }
+      } else if (key === 'shortcuts') {
+        this._shortcutsMutationEpoch = (this._shortcutsMutationEpoch || 0) + 1;
+        localStorage.setItem('wor_shortcuts_dirty', 'true');
+      } else if (key === 'analytics' && data && typeof data === 'object') {
+        this._analyticsMutationEpoch = (this._analyticsMutationEpoch || 0) + 1;
+        try {
+          const prevAnalytics = this._safeParseJson(localStorage.getItem('wor_analytics'), {});
+          const prevSegs = (prevAnalytics && prevAnalytics.segments && typeof prevAnalytics.segments === 'object') ? prevAnalytics.segments : {};
+          const nextSegs = (data.segments && typeof data.segments === 'object') ? data.segments : {};
+          const deletedSegs = new Set(this._safeParseJson(localStorage.getItem('wor_deleted_loop_segments'), []));
+
+          Object.keys(nextSegs).forEach(segKey => {
+            deletedSegs.delete(segKey);
+            const pSeg = prevSegs[segKey];
+            const nSeg = nextSegs[segKey];
+            if (!pSeg) {
+              if (nSeg && (nSeg.name || nSeg.isCustom)) namedSegmentsChanged = true;
+            } else if (
+              pSeg.name !== nSeg.name ||
+              Boolean(pSeg.isCustom) !== Boolean(nSeg.isCustom) ||
+              pSeg.editedAt !== nSeg.editedAt
+            ) {
+              namedSegmentsChanged = true;
+            }
+          });
+          Object.keys(prevSegs).forEach(segKey => {
+            if (!nextSegs[segKey]) {
+              deletedSegs.add(segKey);
+              namedSegmentsChanged = true;
+            }
+          });
+          localStorage.setItem('wor_deleted_loop_segments', JSON.stringify(Array.from(deletedSegs)));
+          localStorage.setItem('wor_analytics_dirty', 'true');
+        } catch (trackErr) { /* ignore */ }
       }
+
       localStorage.setItem('wor_' + key, JSON.stringify(data));
       if (key === 'playlists') {
         localStorage.setItem('wor_playlists_dirty', 'true');
@@ -87,10 +365,18 @@ class DatabaseMixin {
     }
     
     if (key === 'analytics') {
-      if (this._analyticsTimeout) clearTimeout(this._analyticsTimeout);
-      this._analyticsTimeout = setTimeout(() => {
-        this.pushToSupabase(key, data);
-      }, 5000);
+      if ((options && options.immediate) || namedSegmentsChanged) {
+        if (this._analyticsTimeout) {
+          clearTimeout(this._analyticsTimeout);
+          this._analyticsTimeout = null;
+        }
+        this.pushToSupabase('analytics', data);
+      } else if (!this._analyticsTimeout) {
+        this._analyticsTimeout = setTimeout(() => {
+          this._analyticsTimeout = null;
+          this.pushToSupabase('analytics', this.getDb('analytics'));
+        }, 30000);
+      }
     } else {
       this.pushToSupabase(key, data);
     }
@@ -99,18 +385,12 @@ class DatabaseMixin {
   async syncFromSupabase() {
     if (!this.state.user || !window.supabaseClient) return;
     
-    const safeParse = (raw, fallback) => {
-      try {
-        const parsed = JSON.parse(raw);
-        return parsed !== null && parsed !== undefined ? parsed : fallback;
-      } catch (e) {
-        return fallback;
-      }
-    };
+    const safeParse = (raw, fallback) => this._safeParseJson(raw, fallback);
+    const uid = this.state.user.id;
 
     try {
       let needsPlaylistPush = false;
-      const { data: playlists, error: playlistsError } = await supabaseClient.from('playlists').select('*').eq('user_id', this.state.user.id);
+      const { data: playlists, error: playlistsError } = await supabaseClient.from('playlists').select('*').eq('user_id', uid);
       if (playlistsError) {
         console.error("Playlists sync error:", playlistsError);
       } else if (playlists) {
@@ -121,12 +401,12 @@ class DatabaseMixin {
         const isDirty = localStorage.getItem('wor_playlists_dirty') === 'true';
         const needsReconcile = !localStorage.getItem('wor_playlists_reconciled_v2');
         const existingAll = safeParse(localStorage.getItem('wor_playlists') || '[]', []);
-        const otherUsersPlaylists = Array.isArray(existingAll) ? existingAll.filter(p => p.userId && p.userId !== this.state.user.id) : [];
+        const otherUsersPlaylists = Array.isArray(existingAll) ? existingAll.filter(p => p.userId && p.userId !== uid) : [];
 
         if (isDirty || needsReconcile) {
           const deletedIds = new Set(safeParse(localStorage.getItem('wor_deleted_playlists') || '[]', []));
           const dirtyIds = new Set(safeParse(localStorage.getItem('wor_dirty_playlist_ids') || '[]', []));
-          const localUserPlaylists = Array.isArray(existingAll) ? existingAll.filter(p => p.userId === this.state.user.id) : [];
+          const localUserPlaylists = Array.isArray(existingAll) ? existingAll.filter(p => p.userId === uid) : [];
           const mergedMap = new Map();
           cloudPlaylists.forEach(cp => {
             if (!deletedIds.has(cp.id)) mergedMap.set(cp.id, cp);
@@ -135,9 +415,11 @@ class DatabaseMixin {
             if (!lp || !lp.id || deletedIds.has(lp.id)) return;
             const cp = mergedMap.get(lp.id);
             if (!cp) {
-              mergedMap.set(lp.id, lp);
-              dirtyIds.add(lp.id);
-              needsPlaylistPush = true;
+              if (needsReconcile || dirtyIds.has(lp.id)) {
+                mergedMap.set(lp.id, lp);
+                dirtyIds.add(lp.id);
+                needsPlaylistPush = true;
+              }
             } else {
               const localTime = new Date(lp.updatedAt || lp.createdAt || 0).getTime();
               const cloudTime = new Date(cp.updatedAt || cp.createdAt || 0).getTime();
@@ -167,49 +449,117 @@ class DatabaseMixin {
           await this.pushToSupabase('playlists', this.getDb('playlists'));
         }
       }
-      
-      const { data: notes, error: notesError } = await supabaseClient.from('notes').select('*').eq('user_id', this.state.user.id);
+
+      const validNotePlatforms = this._getCloudNotePlatforms();
+      const deletedNoteIds = new Set(safeParse(localStorage.getItem('wor_deleted_notes') || '[]', []));
+      const dirtyNoteIds = new Set(safeParse(localStorage.getItem('wor_dirty_note_ids') || '[]', []));
+      const clearedNoteVideos = new Set(safeParse(localStorage.getItem('wor_cleared_note_videos') || '[]', []));
+      let notesTableSynced = false;
+      let totalCloudNotesCount = 0;
+
+      const { data: notes, error: notesError } = await supabaseClient.from('notes').select('*').eq('user_id', uid);
       if (notesError) {
         console.error("Notes sync error:", notesError);
       } else if (notes) {
+        notesTableSynced = true;
+        totalCloudNotesCount = notes.length;
         const cloudNotes = {};
         notes.forEach(n => {
+          if (!n || deletedNoteIds.has(String(n.id))) return;
           const vId = `${n.platform}_${n.video_id}`;
+          if (clearedNoteVideos.has(vId)) return;
           if (!cloudNotes[vId]) cloudNotes[vId] = [];
           cloudNotes[vId].push({
             id: n.id, userId: n.user_id, text: n.text, transcript: n.transcript || null,
             time: n.timestamp, timestamp: n.timestamp, timestampFormatted: n.timestamp_formatted
           });
         });
-        // Merge: cloud notes take priority, but preserve local __titles AND session UUIDs
-        const existingNotes = JSON.parse(localStorage.getItem('wor_notes') || '{}');
-        if (existingNotes.__titles) cloudNotes.__titles = existingNotes.__titles;
-        
-        const validPlatforms = ['youtube', 'vimeo', 'dailymotion', 'soundcloud', 'twitch', 'facebook', 'mixcloud', 'wistia'];
+
+        const existingNotes = safeParse(localStorage.getItem('wor_notes') || '{}', {});
+        if (existingNotes.__titles) cloudNotes.__titles = { ...existingNotes.__titles };
+        if (existingNotes.__thumbnails) cloudNotes.__thumbnails = { ...existingNotes.__thumbnails };
+
         for (const key of Object.keys(existingNotes)) {
-          if (key !== '__titles' && !validPlatforms.includes(key.split('_')[0])) {
-            cloudNotes[key] = existingNotes[key]; // Preserve session notes
+          if (key === '__titles' || key === '__thumbnails') continue;
+          const plat = key.split('_')[0];
+          if (!validNotePlatforms.includes(plat)) {
+            // Preserve session UUID notes and local-file notes
+            cloudNotes[key] = existingNotes[key];
+          } else if (dirtyNoteIds.size > 0 && Array.isArray(existingNotes[key])) {
+            existingNotes[key].forEach(ln => {
+              if (!ln || !ln.id || deletedNoteIds.has(String(ln.id))) return;
+              if (dirtyNoteIds.has(String(ln.id))) {
+                if (!cloudNotes[key]) cloudNotes[key] = [];
+                const idx = cloudNotes[key].findIndex(cn => String(cn.id) === String(ln.id));
+                if (idx !== -1) cloudNotes[key][idx] = ln;
+                else cloudNotes[key].push(ln);
+              }
+            });
           }
         }
-        
+
+        Object.keys(cloudNotes).forEach(k => {
+          if (Array.isArray(cloudNotes[k])) {
+            cloudNotes[k].sort((a, b) => (Number(a.time) || 0) - (Number(b.time) || 0));
+          }
+        });
         localStorage.setItem('wor_notes', JSON.stringify(cloudNotes));
       }
-      // If notes is empty/null, do NOT overwrite local notes — they may just not have synced yet
-      
-      const { data: settings } = await supabaseClient.from('user_settings').select('*').eq('user_id', this.state.user.id).single();
-      if (settings) {
-        localStorage.setItem('wor_shortcuts', JSON.stringify(settings.shortcuts || {}));
-        localStorage.setItem('wor_analytics', JSON.stringify(settings.analytics || {"totalTime":0,"segments":{}}));
+
+      const { data: settings, error: settingsErr } = await supabaseClient.from('user_settings').select('*').eq('user_id', uid).maybeSingle();
+      if (!settingsErr) {
+        if (localStorage.getItem('wor_shortcuts_dirty') === 'true') {
+          const mergedShortcuts = { ...((settings && settings.shortcuts) || {}), ...(this.getDb('shortcuts') || {}) };
+          localStorage.setItem('wor_shortcuts', JSON.stringify(mergedShortcuts));
+        } else if (settings) {
+          localStorage.setItem('wor_shortcuts', JSON.stringify(settings.shortcuts || {}));
+        }
+
+        const deletedLoopSegs = new Set(safeParse(localStorage.getItem('wor_deleted_loop_segments') || '[]', []));
+        const analyticsDirty = localStorage.getItem('wor_analytics_dirty') === 'true';
+        const analyticsNeedsReconcile = !localStorage.getItem('wor_analytics_reconciled_v1');
+        if (analyticsDirty || analyticsNeedsReconcile) {
+          const localAnalytics = this.getDb('analytics');
+          const cloudAnalytics = (settings && settings.analytics) ? settings.analytics : {};
+          const mergedAnalytics = this._mergeAnalyticsData(localAnalytics, cloudAnalytics, deletedLoopSegs);
+          localStorage.setItem('wor_analytics', JSON.stringify(mergedAnalytics));
+          const localHasData = (Number(localAnalytics.totalTime) || 0) > (Number(cloudAnalytics.totalTime) || 0) ||
+            Object.keys((localAnalytics && localAnalytics.segments) || {}).length > 0 ||
+            deletedLoopSegs.size > 0;
+          if (localHasData) {
+            localStorage.setItem('wor_analytics_dirty', 'true');
+          } else {
+            localStorage.setItem('wor_analytics_reconciled_v1', '1');
+          }
+        } else if (settings) {
+          localStorage.setItem('wor_analytics', JSON.stringify(settings.analytics || { totalTime: 0, weeklyTime: {}, segments: {} }));
+          localStorage.setItem('wor_analytics_reconciled_v1', '1');
+        }
       }
 
-      const { data: instances } = await supabaseClient.from('video_instances').select('*').eq('user_id', this.state.user.id);
-      if (instances) {
-        const localInstances = JSON.parse(localStorage.getItem('wor_instances') || '{}');
-        const localNotes = JSON.parse(localStorage.getItem('wor_notes') || '{}');
+      const { data: instances, error: instancesErr } = await supabaseClient.from('video_instances').select('*').eq('user_id', uid);
+      if (!instancesErr && instances) {
+        const existingInstances = safeParse(localStorage.getItem('wor_instances') || '{}', {});
+        const localNotes = safeParse(localStorage.getItem('wor_notes') || '{}', {});
+        const deletedInstIds = new Set(safeParse(localStorage.getItem('wor_deleted_instances') || '[]', []));
+        const dirtyInstIds = new Set(safeParse(localStorage.getItem('wor_dirty_instance_ids') || '[]', []));
+        const needsInstReconcile = !localStorage.getItem('wor_instances_reconciled_v1');
         let notesUpdated = false;
-        
+        let needsInstPush = deletedInstIds.size > 0;
+
+        const nextInstances = {};
+        // 1. Preserve guest sessions and foreign shared sessions cached locally
+        Object.keys(existingInstances).forEach(id => {
+          const inst = existingInstances[id];
+          if (inst && inst.userId && inst.userId !== uid) {
+            nextInstances[id] = inst;
+          }
+        });
+
+        // 2. Hydrate cloud sessions not tombstoned locally
         instances.forEach(inst => {
-          localInstances[inst.id] = {
+          if (!inst || deletedInstIds.has(inst.id)) return;
+          nextInstances[inst.id] = {
             id: inst.id,
             videoId: inst.video_id,
             platform: inst.platform,
@@ -219,62 +569,117 @@ class DatabaseMixin {
             createdAt: inst.created_at,
             updatedAt: inst.updated_at
           };
-          
-          // Seed local notes database with session notes so they appear in Active Notes summary
-          if (inst.settings && inst.settings.notes && Array.isArray(inst.settings.notes)) {
-             localNotes[inst.id] = inst.settings.notes;
-             notesUpdated = true;
+        });
+
+        // 3. Merge dirty/unreconciled local user sessions, and prune sessions deleted on other devices
+        Object.keys(existingInstances).forEach(id => {
+          const lp = existingInstances[id];
+          if (!lp || (lp.userId && lp.userId !== uid)) return;
+          if (deletedInstIds.has(id)) {
+            if (localNotes[id]) {
+              delete localNotes[id];
+              notesUpdated = true;
+            }
+            return;
+          }
+          const cp = nextInstances[id];
+          if (!cp) {
+            if (dirtyInstIds.has(id) || needsInstReconcile) {
+              lp.userId = uid;
+              nextInstances[id] = lp;
+              dirtyInstIds.add(id);
+              needsInstPush = true;
+            } else if (localNotes[id]) {
+              delete localNotes[id];
+              notesUpdated = true;
+            }
+          } else if (dirtyInstIds.has(id)) {
+            const localTime = new Date(lp.updatedAt || lp.createdAt || 0).getTime();
+            const cloudTime = new Date(cp.updatedAt || cp.createdAt || 0).getTime();
+            if (cloudTime >= localTime) {
+              lp.updatedAt = new Date(Math.max(Date.now(), cloudTime + 1000)).toISOString();
+            }
+            nextInstances[id] = lp;
+            needsInstPush = true;
           }
         });
-        localStorage.setItem('wor_instances', JSON.stringify(localInstances));
+
+        // 4. Sync session notes into wor_notes so Active Notes stays consistent
+        Object.keys(nextInstances).forEach(id => {
+          const inst = nextInstances[id];
+          if (!inst || inst.userId !== uid) return;
+          if (inst.settings && Array.isArray(inst.settings.notes)) {
+            if (inst.settings.notes.length > 0) {
+              localNotes[id] = inst.settings.notes;
+              notesUpdated = true;
+            } else if (localNotes[id]) {
+              delete localNotes[id];
+              notesUpdated = true;
+            }
+          }
+        });
+
+        if (needsInstPush) {
+          localStorage.setItem('wor_dirty_instance_ids', JSON.stringify(Array.from(dirtyInstIds)));
+          localStorage.setItem('wor_instances_dirty', 'true');
+        } else {
+          localStorage.setItem('wor_instances_reconciled_v1', '1');
+        }
+        localStorage.setItem('wor_instances', JSON.stringify(nextInstances));
         if (notesUpdated) {
           localStorage.setItem('wor_notes', JSON.stringify(localNotes));
         }
       }
 
-      const { data: fullHistory } = await supabaseClient.from('user_history').select('*').eq('user_id', this.state.user.id);
-      if (fullHistory) {
+      const { data: fullHistory, error: historyErr } = await supabaseClient.from('user_history').select('*').eq('user_id', uid);
+      if (!historyErr && fullHistory) {
         const localHistory = fullHistory.map(h => ({
           videoId: h.video_id, platform: h.platform, title: h.title,
           userId: h.user_id, loopsCount: h.loops_count, lastPlayed: h.last_played,
-          timestamp: new Date(h.last_played).getTime()
+          timestamp: h.last_played ? new Date(h.last_played).getTime() : 0
         }));
         
-        const existingHistory = JSON.parse(localStorage.getItem('wor_history') || '[]');
-        const otherUsersHistory = existingHistory.filter(h => h.userId !== this.state.user.id);
+        const existingHistory = safeParse(localStorage.getItem('wor_history') || '[]', []);
+        const otherUsersHistory = Array.isArray(existingHistory) ? existingHistory.filter(h => h && h.userId !== uid) : [];
         localStorage.setItem('wor_history', JSON.stringify([...otherUsersHistory, ...localHistory]));
         
-        // Sync playback_progress and legacy notes_data
-        let progressDb = JSON.parse(localStorage.getItem('wor_playback_progress') || '{}');
-        let localNotes = JSON.parse(localStorage.getItem('wor_notes') || '{}');
+        const progressDb = safeParse(localStorage.getItem('wor_playback_progress') || '{}', {});
+        const localNotes = safeParse(localStorage.getItem('wor_notes') || '{}', {});
+        const dirtySavedLoops = safeParse(localStorage.getItem('wor_dirty_saved_loops') || '{}', {});
         let progressUpdated = false;
         let notesUpdatedFromHistory = false;
 
-        // Also sync any saved_loop_data (A-B timestamps) attached to their history
-        const savedLoops = JSON.parse(localStorage.getItem('wor_saved_loops') || '{}');
+        const savedLoops = safeParse(localStorage.getItem('wor_saved_loops') || '{}', {});
         let loopsUpdated = false;
         fullHistory.forEach(h => {
-          if (h.saved_loop_data) {
-            savedLoops[h.video_id] = h.saved_loop_data;
-            loopsUpdated = true;
+          if (h.saved_loop_data && !dirtySavedLoops[h.video_id]) {
+            const localLoop = savedLoops[h.video_id];
+            const localLoopTs = Number(localLoop && localLoop.updatedAt) || 0;
+            const cloudLoopTs = Number(h.saved_loop_data && h.saved_loop_data.updatedAt) || 0;
+            if (!localLoop || cloudLoopTs >= localLoopTs) {
+              savedLoops[h.video_id] = h.saved_loop_data;
+              loopsUpdated = true;
+            }
           }
-          if (h.notes_data) {
+          // Only fall back to legacy user_history.notes_data if notes table has 0 notes across the account and video was not cleared
+          if (Array.isArray(h.notes_data) && h.notes_data.length > 0) {
             const vId = `${h.platform}_${h.video_id}`;
-            localNotes[vId] = h.notes_data;
-            notesUpdatedFromHistory = true;
+            if ((!notesTableSynced || totalCloudNotesCount === 0) && !localNotes[vId] && !clearedNoteVideos.has(vId)) {
+              localNotes[vId] = h.notes_data;
+              notesUpdatedFromHistory = true;
+            }
           }
           if (h.last_timestamp > 0 && h.duration > 0) {
             const existing = progressDb[h.video_id];
             const cloudTime = new Date(h.last_played || 0).getTime();
             if (!existing || cloudTime > (existing.ts || 0)) {
-               progressDb[h.video_id] = { t: h.last_timestamp, d: h.duration, ts: cloudTime };
-               progressUpdated = true;
+              progressDb[h.video_id] = { t: h.last_timestamp, d: h.duration, ts: cloudTime };
+              progressUpdated = true;
             }
           }
         });
         if (loopsUpdated) {
           localStorage.setItem('wor_saved_loops', JSON.stringify(savedLoops));
-          // If the currently playing video got synced, reload its timestamps!
           if (this.state.currentVideo && savedLoops[this.state.currentVideo.id]) {
             this.loadLoopData(this.state.currentVideo.id);
           }
@@ -286,16 +691,76 @@ class DatabaseMixin {
           localStorage.setItem('wor_notes', JSON.stringify(localNotes));
         }
 
-        const localFavs = fullHistory.filter(h => h.is_favorite).map(h => ({
-          id: 'fav_' + h.video_id, userId: h.user_id, videoId: h.video_id,
-          platform: h.platform, title: h.title, timestamp: h.last_played
-        }));
-        localStorage.setItem('wor_favorites', JSON.stringify(localFavs));
+        // Merge cloud favorites with any local dirty favorite adds/removes and preserve other users' cached favorites
+        const existingFavs = safeParse(localStorage.getItem('wor_favorites') || '[]', []);
+        const otherUsersFavs = Array.isArray(existingFavs) ? existingFavs.filter(f => f && f.userId && f.userId !== uid) : [];
+        const dirtyFavAdds = safeParse(localStorage.getItem('wor_dirty_fav_adds') || '{}', {});
+        const dirtyFavRemoves = new Set(safeParse(localStorage.getItem('wor_dirty_fav_removes') || '[]', []));
+        const favNeedsReconcile = !localStorage.getItem('wor_favorites_reconciled_v1');
+
+        const mergedFavMap = new Map();
+        fullHistory.filter(h => h.is_favorite).forEach(h => {
+          const fk = `${h.platform}_${h.video_id}`;
+          if (dirtyFavRemoves.has(fk)) return;
+          mergedFavMap.set(fk, {
+            id: 'fav_' + h.video_id,
+            userId: h.user_id,
+            videoId: h.video_id,
+            platform: h.platform,
+            title: h.title,
+            timestamp: h.last_played || new Date().toISOString()
+          });
+        });
+
+        if (favNeedsReconcile && Array.isArray(existingFavs)) {
+          existingFavs.forEach(f => {
+            if (!f || (f.userId && f.userId !== uid) || !f.platform || f.platform === 'local') return;
+            const vid = f.videoId || f.id;
+            if (!vid || String(vid).startsWith('fav_')) return;
+            const fk = `${f.platform}_${vid}`;
+            if (!dirtyFavRemoves.has(fk) && !mergedFavMap.has(fk)) {
+              dirtyFavAdds[fk] = {
+                videoId: vid,
+                platform: f.platform,
+                title: f.title || 'Unknown Video',
+                timestamp: f.timestamp || new Date().toISOString()
+              };
+            }
+          });
+        }
+
+        Object.keys(dirtyFavAdds).forEach(fk => {
+          if (dirtyFavRemoves.has(fk)) return;
+          const a = dirtyFavAdds[fk];
+          if (!a || !a.videoId || !a.platform) return;
+          mergedFavMap.set(fk, {
+            id: 'fav_' + a.videoId,
+            userId: uid,
+            videoId: a.videoId,
+            platform: a.platform,
+            title: a.title || 'Unknown Video',
+            timestamp: a.timestamp || new Date().toISOString()
+          });
+        });
+
+        if (Object.keys(dirtyFavAdds).length > 0 || dirtyFavRemoves.size > 0) {
+          localStorage.setItem('wor_dirty_fav_adds', JSON.stringify(dirtyFavAdds));
+          localStorage.setItem('wor_favorites_dirty', 'true');
+        } else {
+          localStorage.setItem('wor_favorites_reconciled_v1', '1');
+        }
+        localStorage.setItem('wor_favorites', JSON.stringify([...otherUsersFavs, ...Array.from(mergedFavMap.values())]));
       }
       
       this.state.isSyncedFromSupabase = true;
 
+      if (typeof this.reloadShortcuts === 'function') this.reloadShortcuts();
       if (this.state.activeTab === 'playlists') this.renderPlaylistsTab();
+      if (this.state.activeTab === 'favorites') this.renderFavoritesTab();
+      if (this.state.activeTab === 'saved-sessions' && typeof this.renderSavedSessionsTab === 'function') this.renderSavedSessionsTab();
+      if (this.state.activeTab === 'saved-loops' && typeof this.renderSavedLoopsTab === 'function') this.renderSavedLoopsTab();
+      if (this.state.activeTab === 'analytics' && typeof this.renderAnalyticsTab === 'function') this.renderAnalyticsTab();
+      if (this.state.activeTab === 'history' && typeof this.renderHistoryTab === 'function') this.renderHistoryTab();
       if (!this.state.activeNativePlaylistId && (!this.state.playlistQueue || this.state.playlistQueue.length === 0)) {
         try {
           const savedNativePlId = sessionStorage.getItem('wor_active_playlist_id');
@@ -311,18 +776,301 @@ class DatabaseMixin {
         this.syncActiveNativePlaylistQueue(this.state.activeNativePlaylistId);
       }
       if (typeof this.updatePlaylistButtonUI === 'function') this.updatePlaylistButtonUI();
-      if (this.state.activeTab === 'notes') this.renderNotes();
+      if (this.state.currentVideo && typeof this.renderNotes === 'function') this.renderNotes();
+      if (this.state.activeTab === 'notes' && typeof this.renderSavedNotesTab === 'function') this.renderSavedNotesTab();
       this.updateFavoriteButtonUI();
 
       if (needsPlaylistPush || localStorage.getItem('wor_playlists_dirty') === 'true') {
         await this.pushToSupabase('playlists', this.getDb('playlists'));
       }
+      if (localStorage.getItem('wor_favorites_dirty') === 'true') {
+        await this.pushToSupabase('favorites', this.getDb('favorites'));
+      }
+      if (localStorage.getItem('wor_instances_dirty') === 'true') {
+        await this.pushToSupabase('instances', this.getDb('instances'));
+      }
+      if (localStorage.getItem('wor_notes_dirty') === 'true') {
+        await this.pushToSupabase('notes', this.getDb('notes'));
+      }
+      if (localStorage.getItem('wor_shortcuts_dirty') === 'true') {
+        await this.pushToSupabase('shortcuts', this.getDb('shortcuts'));
+      }
+      if (localStorage.getItem('wor_analytics_dirty') === 'true') {
+        await this.pushToSupabase('analytics', this.getDb('analytics'));
+      }
+      await this.flushDirtySavedLoops();
     } catch (err) {
       console.error("Error syncing from Supabase:", err);
       this.state.isSyncedFromSupabase = true;
       if (localStorage.getItem('wor_playlists_dirty') === 'true') {
         await this.pushToSupabase('playlists', this.getDb('playlists'));
       }
+    }
+  }
+
+  async flushDirtySavedLoops() {
+    if (!this.state.user || !window.supabaseClient) return;
+    const dirtyMap = this._safeParseJson(localStorage.getItem('wor_dirty_saved_loops') || '{}', {});
+    const videoIds = Object.keys(dirtyMap);
+    if (videoIds.length === 0) return;
+
+    const savedLoops = this._safeParseJson(localStorage.getItem('wor_saved_loops') || '{}', {});
+    const historyDb = this.getDb('history');
+    for (const vid of videoIds) {
+      const meta = dirtyMap[vid];
+      const loopObj = savedLoops[vid];
+      if (!loopObj) {
+        delete dirtyMap[vid];
+        continue;
+      }
+      const platform = (meta && meta.platform) ||
+        (this.state.currentVideo && this.state.currentVideo.id === vid ? (this.state.currentVideo.platform || this.state.currentPlatform) : null) ||
+        ((historyDb.find(h => h && h.videoId === vid && h.userId === this.state.user.id) || {}).platform) ||
+        'youtube';
+      if (platform === 'local') {
+        delete dirtyMap[vid];
+        continue;
+      }
+      const title = (meta && meta.title && meta.title !== 'Loading title...' ? meta.title : null) ||
+        ((historyDb.find(h => h && h.videoId === vid && h.platform === platform && h.userId === this.state.user.id) || {}).title) ||
+        (this.state.currentVideo && this.state.currentVideo.id === vid ? this.state.currentVideo.title : '') ||
+        '';
+      const payload = {
+        user_id: this.state.user.id,
+        video_id: vid,
+        platform: platform,
+        saved_loop_data: loopObj,
+        last_played: new Date().toISOString()
+      };
+      if (title && title !== 'Loading title...') payload.title = title;
+      const { error } = await supabaseClient.from('user_history').upsert(payload, { onConflict: 'user_id, video_id, platform' });
+      if (!error) {
+        delete dirtyMap[vid];
+      }
+    }
+    if (Object.keys(dirtyMap).length === 0) {
+      localStorage.removeItem('wor_dirty_saved_loops');
+    } else {
+      localStorage.setItem('wor_dirty_saved_loops', JSON.stringify(dirtyMap));
+    }
+  }
+
+  flushPendingAnalyticsSync() {
+    if (this._analyticsTimeout) {
+      clearTimeout(this._analyticsTimeout);
+      this._analyticsTimeout = null;
+    }
+    if (this.state && this.state.user && this.state.isSyncedFromSupabase && localStorage.getItem('wor_analytics_dirty') === 'true') {
+      this.pushToSupabase('analytics', this.getDb('analytics'));
+    }
+  }
+
+  async refreshFavoritesFromCloud(force = false) {
+    if (!this.state.user || !window.supabaseClient) return;
+    const now = Date.now();
+    if (!force && this._lastFavoritesCloudRefresh && (now - this._lastFavoritesCloudRefresh) < 3000) return;
+    this._lastFavoritesCloudRefresh = now;
+    try {
+      if (localStorage.getItem('wor_favorites_dirty') === 'true') {
+        if (this.state.isSyncedFromSupabase) {
+          await this.pushToSupabase('favorites', this.getDb('favorites'));
+        }
+        return;
+      }
+      const uid = this.state.user.id;
+      const fetchEpoch = this._favoritesMutationEpoch || 0;
+      const { data: favRows, error } = await supabaseClient.from('user_history')
+        .select('video_id, platform, title, last_played, loops_count')
+        .eq('user_id', uid)
+        .eq('is_favorite', true);
+      if (error || !favRows || localStorage.getItem('wor_favorites_dirty') === 'true' || (this._favoritesMutationEpoch || 0) !== fetchEpoch) return;
+      const existingFavs = this.getDb('favorites');
+      const otherUsersFavs = Array.isArray(existingFavs) ? existingFavs.filter(f => f && f.userId && f.userId !== uid) : [];
+      const cloudFavs = favRows.map(h => ({
+        id: 'fav_' + h.video_id,
+        userId: uid,
+        videoId: h.video_id,
+        platform: h.platform,
+        title: h.title,
+        timestamp: h.last_played || new Date().toISOString()
+      }));
+      localStorage.setItem('wor_favorites', JSON.stringify([...otherUsersFavs, ...cloudFavs]));
+      this.updateFavoriteButtonUI();
+      if (this.state.activeTab === 'favorites') this.renderFavoritesTab();
+    } catch (e) {
+      console.warn("Failed to refresh favorites from cloud:", e);
+    }
+  }
+
+  async refreshInstancesFromCloud(force = false) {
+    if (!this.state.user || !window.supabaseClient) return;
+    const now = Date.now();
+    if (!force && this._lastInstancesCloudRefresh && (now - this._lastInstancesCloudRefresh) < 3000) return;
+    this._lastInstancesCloudRefresh = now;
+    try {
+      if (localStorage.getItem('wor_instances_dirty') === 'true') {
+        if (this.state.isSyncedFromSupabase) {
+          await this.pushToSupabase('instances', this.getDb('instances'));
+        }
+        return;
+      }
+      const uid = this.state.user.id;
+      const fetchEpoch = this._instancesMutationEpoch || 0;
+      const { data: instances, error } = await supabaseClient.from('video_instances').select('*').eq('user_id', uid);
+      if (error || !instances || localStorage.getItem('wor_instances_dirty') === 'true' || (this._instancesMutationEpoch || 0) !== fetchEpoch) return;
+      const existingInstances = this.getDb('instances');
+      const localNotes = this.getDb('notes');
+      let notesUpdated = false;
+      const nextInstances = {};
+
+      Object.keys(existingInstances).forEach(id => {
+        const inst = existingInstances[id];
+        if (inst && inst.userId && inst.userId !== uid) {
+          nextInstances[id] = inst;
+        }
+      });
+
+      const cloudIdSet = new Set();
+      instances.forEach(inst => {
+        cloudIdSet.add(inst.id);
+        nextInstances[inst.id] = {
+          id: inst.id,
+          videoId: inst.video_id,
+          platform: inst.platform,
+          title: inst.video_title,
+          settings: inst.settings,
+          userId: inst.user_id,
+          createdAt: inst.created_at,
+          updatedAt: inst.updated_at
+        };
+        if (inst.settings && Array.isArray(inst.settings.notes)) {
+          if (inst.settings.notes.length > 0) {
+            localNotes[inst.id] = inst.settings.notes;
+            notesUpdated = true;
+          } else if (localNotes[inst.id]) {
+            delete localNotes[inst.id];
+            notesUpdated = true;
+          }
+        }
+      });
+
+      Object.keys(existingInstances).forEach(id => {
+        const inst = existingInstances[id];
+        if (inst && (!inst.userId || inst.userId === uid) && !cloudIdSet.has(id) && localNotes[id]) {
+          delete localNotes[id];
+          notesUpdated = true;
+        }
+      });
+
+      localStorage.setItem('wor_instances', JSON.stringify(nextInstances));
+      if (notesUpdated) {
+        localStorage.setItem('wor_notes', JSON.stringify(localNotes));
+      }
+      if (this.state.activeTab === 'saved-sessions' && typeof this.renderSavedSessionsTab === 'function') this.renderSavedSessionsTab();
+      if (this.state.activeTab === 'notes' && typeof this.renderSavedNotesTab === 'function') this.renderSavedNotesTab();
+    } catch (e) {
+      console.warn("Failed to refresh sessions from cloud:", e);
+    }
+  }
+
+  async refreshNotesFromCloud(force = false) {
+    if (!this.state.user || !window.supabaseClient) return;
+    const now = Date.now();
+    if (!force && this._lastNotesCloudRefresh && (now - this._lastNotesCloudRefresh) < 3000) return;
+    this._lastNotesCloudRefresh = now;
+    try {
+      if (localStorage.getItem('wor_notes_dirty') === 'true') {
+        if (this.state.isSyncedFromSupabase) {
+          await this.pushToSupabase('notes', this.getDb('notes'));
+        }
+        return;
+      }
+      const uid = this.state.user.id;
+      const fetchEpoch = this._notesMutationEpoch || 0;
+      const { data: notes, error } = await supabaseClient.from('notes').select('*').eq('user_id', uid);
+      if (error || !notes || localStorage.getItem('wor_notes_dirty') === 'true' || (this._notesMutationEpoch || 0) !== fetchEpoch) return;
+      const validNotePlatforms = this._getCloudNotePlatforms();
+      const cloudNotes = {};
+      notes.forEach(n => {
+        const vId = `${n.platform}_${n.video_id}`;
+        if (!cloudNotes[vId]) cloudNotes[vId] = [];
+        cloudNotes[vId].push({
+          id: n.id, userId: n.user_id, text: n.text, transcript: n.transcript || null,
+          time: n.timestamp, timestamp: n.timestamp, timestampFormatted: n.timestamp_formatted
+        });
+      });
+      Object.keys(cloudNotes).forEach(k => {
+        cloudNotes[k].sort((a, b) => (Number(a.time) || 0) - (Number(b.time) || 0));
+      });
+      const existingNotes = this.getDb('notes');
+      if (existingNotes.__titles) cloudNotes.__titles = existingNotes.__titles;
+      if (existingNotes.__thumbnails) cloudNotes.__thumbnails = existingNotes.__thumbnails;
+      Object.keys(existingNotes).forEach(k => {
+        if (k === '__titles' || k === '__thumbnails') return;
+        if (!validNotePlatforms.includes(k.split('_')[0])) {
+          cloudNotes[k] = existingNotes[k];
+        }
+      });
+      localStorage.setItem('wor_notes', JSON.stringify(cloudNotes));
+      if (this.state.currentVideo && typeof this.renderNotes === 'function') this.renderNotes();
+      if (this.state.activeTab === 'notes' && typeof this.renderSavedNotesTab === 'function') this.renderSavedNotesTab();
+    } catch (e) {
+      console.warn("Failed to refresh notes from cloud:", e);
+    }
+  }
+
+  async refreshSettingsFromCloud(force = false) {
+    if (!this.state.user || !window.supabaseClient) return;
+    const now = Date.now();
+    if (!force && this._lastSettingsCloudRefresh && (now - this._lastSettingsCloudRefresh) < 3000) return;
+    this._lastSettingsCloudRefresh = now;
+    try {
+      if (localStorage.getItem('wor_shortcuts_dirty') === 'true' && this.state.isSyncedFromSupabase) {
+        await this.pushToSupabase('shortcuts', this.getDb('shortcuts'));
+      }
+      if (localStorage.getItem('wor_analytics_dirty') === 'true' && this.state.isSyncedFromSupabase) {
+        await this.pushToSupabase('analytics', this.getDb('analytics'));
+        return;
+      }
+      const uid = this.state.user.id;
+      const fetchAnalyticsEpoch = this._analyticsMutationEpoch || 0;
+      const fetchShortcutsEpoch = this._shortcutsMutationEpoch || 0;
+      const { data: settings, error } = await supabaseClient.from('user_settings').select('*').eq('user_id', uid).maybeSingle();
+      if (error || !settings) return;
+      if (localStorage.getItem('wor_shortcuts_dirty') !== 'true' && (this._shortcutsMutationEpoch || 0) === fetchShortcutsEpoch && settings.shortcuts) {
+        localStorage.setItem('wor_shortcuts', JSON.stringify(settings.shortcuts));
+        if (typeof this.reloadShortcuts === 'function') this.reloadShortcuts();
+      }
+      if (localStorage.getItem('wor_analytics_dirty') !== 'true' && (this._analyticsMutationEpoch || 0) === fetchAnalyticsEpoch && settings.analytics) {
+        const deletedSegs = new Set(this._safeParseJson(localStorage.getItem('wor_deleted_loop_segments') || '[]', []));
+        const merged = this._mergeAnalyticsData(this.getDb('analytics'), settings.analytics, deletedSegs);
+        localStorage.setItem('wor_analytics', JSON.stringify(merged));
+        if (this.state.activeTab === 'saved-loops' && typeof this.renderSavedLoopsTab === 'function') this.renderSavedLoopsTab();
+        if (this.state.activeTab === 'analytics' && typeof this.renderAnalyticsTab === 'function') this.renderAnalyticsTab();
+      }
+    } catch (e) {
+      console.warn("Failed to refresh settings from cloud:", e);
+    }
+  }
+
+  async refreshActiveDataFromCloud() {
+    if (!this.state.user || !window.supabaseClient) return;
+    await this.refreshPlaylistsFromCloud();
+    if (localStorage.getItem('wor_favorites_dirty') === 'true' || this.state.activeTab === 'favorites' || this.state.currentVideo) {
+      await this.refreshFavoritesFromCloud();
+    }
+    if (localStorage.getItem('wor_instances_dirty') === 'true' || this.state.activeTab === 'saved-sessions' || this.state.activeTab === 'notes') {
+      await this.refreshInstancesFromCloud();
+    }
+    if (localStorage.getItem('wor_notes_dirty') === 'true' || this.state.activeTab === 'notes' || this.state.currentVideo) {
+      await this.refreshNotesFromCloud();
+    }
+    if (localStorage.getItem('wor_analytics_dirty') === 'true' || localStorage.getItem('wor_shortcuts_dirty') === 'true' || this.state.activeTab === 'saved-loops' || this.state.activeTab === 'analytics') {
+      await this.refreshSettingsFromCloud();
+    }
+    await this.flushDirtySavedLoops();
+    if (this.state.activeTab === 'history' && typeof this.renderHistoryTab === 'function') {
+      this.renderHistoryTab();
     }
   }
 
@@ -417,8 +1165,17 @@ class DatabaseMixin {
               }
 
               // Pull-merge any remote playlists created/updated on another device into localStorage without bumping mutation epoch
+              const isReconciled = localStorage.getItem('wor_playlists_reconciled_v2') === '1';
+              if (isReconciled) {
+                for (let idx = userPlaylists.length - 1; idx >= 0; idx--) {
+                  const lp = userPlaylists[idx];
+                  if (lp && !serverMap.has(lp.id) && !dirtyIds.has(lp.id)) {
+                    userPlaylists.splice(idx, 1);
+                  }
+                }
+              }
               const localMap = new Map(userPlaylists.map(p => [p.id, p]));
-              let pulledRemoteChanges = false;
+              let pulledRemoteChanges = isReconciled && (localMap.size !== latestPlaylists.filter(p => p.userId === this.state.user.id).length);
               serverPlaylists.forEach(sp => {
                 if (explicitDeletedIds.has(sp.id)) return;
                 const mappedRemote = {
@@ -455,6 +1212,7 @@ class DatabaseMixin {
             }
 
             if (userPlaylists.length > 0) {
+              const isReconciled = localStorage.getItem('wor_playlists_reconciled_v2') === '1';
               const toSafeIso = (val, fallback) => {
                 if (!val) return fallback;
                 const d = new Date(val);
@@ -473,7 +1231,7 @@ class DatabaseMixin {
                   updated_at: updatedIso
                 };
               });
-              const toInsert = rows.filter(r => !serverMap.has(r.id) && !explicitDeletedIds.has(r.id));
+              const toInsert = rows.filter(r => !serverMap.has(r.id) && !explicitDeletedIds.has(r.id) && (!isReconciled || dirtyIds.has(r.id)));
               const toUpdate = rows.filter(r => {
                 if (!serverMap.has(r.id) || explicitDeletedIds.has(r.id)) return false;
                 if (dirtyIds.size > 0 && !dirtyIds.has(r.id)) return false;
@@ -589,112 +1347,479 @@ class DatabaseMixin {
         }).catch(err => console.error("Playlist push queue error:", err));
         await this._playlistPushChain;
       } else if (key === 'notes') {
-          const userNotes = [];
-          const validPlatforms = ['youtube', 'vimeo', 'dailymotion', 'soundcloud', 'twitch', 'facebook', 'mixcloud', 'wistia'];
-          for (const vId in data) {
-             if (vId === '__titles') continue;
-             const parts = vId.split('_');
-             if (!validPlatforms.includes(parts[0])) continue; // Skip session UUIDs, they sync via video_instances
-             
-             data[vId].forEach(n => {
-               if (!n.userId || n.userId === this.state.user.id) {
-                 userNotes.push({
-                   id: n.id, user_id: this.state.user.id, video_id: parts.slice(1).join('_'), platform: parts[0],
-                   text: n.text, transcript: n.transcript || null, timestamp: n.time !== undefined ? n.time : (n.timestamp || 0), timestamp_formatted: n.timestampFormatted || n.timestamp_formatted || '0:00'
-                 });
-               }
-             });
-          }
-          
-          // Clean up deleted notes from Supabase
-          const { data: serverNotes } = await supabaseClient.from('notes').select('id').eq('user_id', this.state.user.id);
-          if (serverNotes) {
-            const localIds = new Set(userNotes.map(n => n.id));
-            const toDelete = serverNotes.filter(n => !localIds.has(n.id)).map(n => n.id);
-            if (toDelete.length > 0) {
-              await supabaseClient.from('notes').delete().eq('user_id', this.state.user.id).in('id', toDelete);
+        this._notesPushChain = (this._notesPushChain || Promise.resolve()).then(async () => {
+          if (!this.state.user || !window.supabaseClient) return;
+          const uid = this.state.user.id;
+          const pushEpoch = this._notesMutationEpoch || 0;
+          const latestNotesDb = this.getDb('notes');
+          const validPlatforms = this._getCloudNotePlatforms();
+
+          const runNotesSync = async () => {
+            const deletedIds = new Set(this._safeParseJson(localStorage.getItem('wor_deleted_notes') || '[]', []).map(String));
+            const dirtyIds = new Set(this._safeParseJson(localStorage.getItem('wor_dirty_note_ids') || '[]', []).map(String));
+            const clearedVideos = new Set(this._safeParseJson(localStorage.getItem('wor_cleared_note_videos') || '[]', []));
+            const isReconciled = localStorage.getItem('wor_notes_reconciled_v1') === '1';
+
+            const userNotes = [];
+            for (const vId in latestNotesDb) {
+              if (vId === '__titles' || vId === '__thumbnails') continue;
+              const parts = vId.split('_');
+              if (!validPlatforms.includes(parts[0])) continue;
+              const arr = latestNotesDb[vId];
+              if (!Array.isArray(arr)) continue;
+              arr.forEach(n => {
+                if (!n || !n.id || deletedIds.has(String(n.id))) return;
+                if (!n.userId || n.userId === uid) {
+                  const tsVal = n.time !== undefined ? n.time : (n.timestamp || 0);
+                  const m = Math.floor(tsVal / 60).toString().padStart(2, '0');
+                  const s = Math.floor(tsVal % 60).toString().padStart(2, '0');
+                  userNotes.push({
+                    id: String(n.id),
+                    user_id: uid,
+                    video_id: parts.slice(1).join('_'),
+                    platform: parts[0],
+                    text: n.text,
+                    transcript: n.transcript || null,
+                    timestamp: tsVal,
+                    timestamp_formatted: n.timestampFormatted || n.timestamp_formatted || `${m}:${s}`
+                  });
+                }
+              });
             }
+
+            // 1. Delete ONLY explicitly tombstoned notes — never wipe notes created on another device!
+            if (deletedIds.size > 0) {
+              const { error: delErr } = await supabaseClient.from('notes').delete().eq('user_id', uid).in('id', Array.from(deletedIds));
+              if (delErr) return delErr;
+            }
+
+            // 2. Clear legacy user_history.notes_data for videos whose notes were cleared so reload never resurrects them
+            for (const clearedVid of clearedVideos) {
+              const parts = clearedVid.split('_');
+              const plat = parts[0];
+              const vid = parts.slice(1).join('_');
+              if (validPlatforms.includes(plat) && vid) {
+                await supabaseClient.from('user_history')
+                  .update({ notes_data: [] })
+                  .eq('user_id', uid)
+                  .eq('platform', plat)
+                  .eq('video_id', vid);
+              }
+            }
+
+            // 3. Fetch server notes to pull-merge remote additions and insert/update only dirty local notes
+            const { data: serverNotes, error: selErr } = await supabaseClient.from('notes').select('*').eq('user_id', uid);
+            if (selErr) return selErr;
+            const serverMap = new Map((serverNotes || []).map(sn => [String(sn.id), sn]));
+
+            const toInsert = userNotes.filter(n => !serverMap.has(n.id) && (!isReconciled || dirtyIds.has(n.id)));
+            const toUpdate = userNotes.filter(n => serverMap.has(n.id) && dirtyIds.has(n.id));
+
+            for (const note of toInsert) {
+              const { error: insErr } = await supabaseClient.from('notes').insert([note]);
+              if (insErr) return insErr;
+            }
+            for (const note of toUpdate) {
+              const { error: updErr } = await supabaseClient.from('notes')
+                .update({
+                  text: note.text,
+                  transcript: note.transcript,
+                  timestamp: note.timestamp,
+                  timestamp_formatted: note.timestamp_formatted
+                })
+                .eq('id', note.id)
+                .eq('user_id', uid);
+              if (updErr) return updErr;
+            }
+
+            // Pull-merge remote notes added on another device if no new local edits happened mid-flight
+            if (serverNotes && (this._notesMutationEpoch || 0) === pushEpoch) {
+              const mergedDb = {};
+              if (latestNotesDb.__titles) mergedDb.__titles = latestNotesDb.__titles;
+              if (latestNotesDb.__thumbnails) mergedDb.__thumbnails = latestNotesDb.__thumbnails;
+              Object.keys(latestNotesDb).forEach(k => {
+                if (k === '__titles' || k === '__thumbnails') return;
+                if (!validPlatforms.includes(k.split('_')[0])) {
+                  mergedDb[k] = latestNotesDb[k];
+                }
+              });
+              const updatedMap = new Map(toUpdate.map(n => [n.id, n]));
+              serverNotes.forEach(sn => {
+                const sid = String(sn.id);
+                if (deletedIds.has(sid)) return;
+                const src = updatedMap.get(sid) || sn;
+                const vId = `${sn.platform}_${sn.video_id}`;
+                if (!mergedDb[vId]) mergedDb[vId] = [];
+                mergedDb[vId].push({
+                  id: sid,
+                  userId: uid,
+                  text: src.text,
+                  transcript: src.transcript || null,
+                  time: src.timestamp,
+                  timestamp: src.timestamp,
+                  timestampFormatted: src.timestamp_formatted
+                });
+              });
+              toInsert.forEach(n => {
+                const vId = `${n.platform}_${n.video_id}`;
+                if (!mergedDb[vId]) mergedDb[vId] = [];
+                if (!mergedDb[vId].some(existing => String(existing.id) === n.id)) {
+                  mergedDb[vId].push({
+                    id: n.id,
+                    userId: uid,
+                    text: n.text,
+                    transcript: n.transcript || null,
+                    time: n.timestamp,
+                    timestamp: n.timestamp,
+                    timestampFormatted: n.timestamp_formatted
+                  });
+                }
+              });
+              Object.keys(mergedDb).forEach(k => {
+                if (Array.isArray(mergedDb[k])) {
+                  mergedDb[k].sort((a, b) => (Number(a.time) || 0) - (Number(b.time) || 0));
+                }
+              });
+              localStorage.setItem('wor_notes', JSON.stringify(mergedDb));
+              if (this.state.currentVideo && typeof this.renderNotes === 'function') this.renderNotes();
+              if (this.state.activeTab === 'notes' && typeof this.renderSavedNotesTab === 'function') this.renderSavedNotesTab();
+            }
+            return null;
+          };
+
+          let syncErr = await runNotesSync();
+          if (syncErr && (syncErr.code === 'PGRST301' || (syncErr.message || '').toLowerCase().includes('jwt'))) {
+            try {
+              const { data: refData, error: refErr } = await supabaseClient.auth.refreshSession();
+              if (!refErr && refData && refData.session) syncErr = await runNotesSync();
+            } catch (e) { /* ignore */ }
           }
 
-          for (const note of userNotes) {
-            const { error } = await supabaseClient.from('notes').upsert(note);
-            if (error && (error.code === '42501' || error.message.includes('row-level security'))) {
-               this.openUpgradeModal("Free tier limit: Notes can only be added to 5 videos. Please upgrade to Pro.");
-               await this.syncFromSupabase(); // Rollback local changes from server
-            } else if (error) {
-               console.error("Note upsert failed:", error, "Note:", note);
+          if (!syncErr) {
+            localStorage.setItem('wor_notes_reconciled_v1', '1');
+            if ((this._notesMutationEpoch || 0) === pushEpoch) {
+              localStorage.removeItem('wor_notes_dirty');
+              localStorage.removeItem('wor_dirty_note_ids');
+              localStorage.removeItem('wor_deleted_notes');
+              localStorage.removeItem('wor_cleared_note_videos');
             }
+          } else if (syncErr.code === '42501' || (syncErr.message || '').toLowerCase().includes('row-level security') || (syncErr.message || '').toLowerCase().includes('limit')) {
+            localStorage.removeItem('wor_notes_dirty');
+            localStorage.removeItem('wor_dirty_note_ids');
+            this.openUpgradeModal("Free tier limit: Notes can only be added to 5 videos. Please upgrade to Pro.");
+            await this.syncFromSupabase();
+          } else {
+            console.warn("Notes cloud sync deferred (saved locally):", syncErr);
           }
+        }).catch(err => console.error("Notes push queue error:", err));
+        await this._notesPushChain;
       } else if (key === 'shortcuts') {
-        await supabaseClient.from('user_settings').upsert({ user_id: this.state.user.id, shortcuts: data }).then(({ error }) => {
-          if (error) console.error("Shortcuts upsert failed:", error);
-        });
-      } else if (key === 'analytics') {
-        await supabaseClient.from('user_settings').upsert({ user_id: this.state.user.id, analytics: data }).then(({ error }) => {
-          if (error) console.error("Analytics upsert failed:", error);
-        });
-      } else if (key === 'instances') {
-        const instancesToPush = [];
-        for (const uuid in data) {
-          const inst = data[uuid];
-          if (!inst.userId || inst.userId === this.state.user.id) {
-            instancesToPush.push({
-              id: inst.id,
-              user_id: this.state.user.id,
-              video_id: inst.videoId,
-              platform: inst.platform,
-              video_title: inst.title,
-              settings: inst.settings,
-              updated_at: inst.updatedAt || new Date().toISOString()
-            });
-          }
-        }
-        
-        // Clean up deleted instances from Supabase
-        const { data: serverInstances } = await supabaseClient.from('video_instances').select('id').eq('user_id', this.state.user.id);
-        if (serverInstances) {
-          const localIds = new Set(instancesToPush.map(i => i.id));
-          const toDelete = serverInstances.filter(i => !localIds.has(i.id)).map(i => i.id);
-          if (toDelete.length > 0) {
-            await supabaseClient.from('video_instances').delete().eq('user_id', this.state.user.id).in('id', toDelete);
-          }
-        }
-
-        for (const inst of instancesToPush) {
-          const { error } = await supabaseClient.from('video_instances').upsert(inst);
-          if (error) console.error("Instance upsert failed:", error);
-        }
-      } else if (key === 'favorites') {
-        const userFavs = data.filter(f => !f.userId || f.userId === this.state.user.id);
-        
-        // Clean up deleted favorites (set is_favorite = false)
-        const { data: serverFavs } = await supabaseClient.from('user_history')
-          .select('video_id, platform')
-          .eq('user_id', this.state.user.id)
-          .eq('is_favorite', true);
-          
-        if (serverFavs) {
-          const localKeys = new Set(userFavs.map(f => `${f.videoId || f.id}_${f.platform}`));
-          for (const sf of serverFavs) {
-            if (!localKeys.has(`${sf.video_id}_${sf.platform}`)) {
-              await supabaseClient.from('user_history').update({ is_favorite: false })
-                .eq('user_id', this.state.user.id).eq('video_id', sf.video_id).eq('platform', sf.platform);
+        this._settingsPushChain = (this._settingsPushChain || Promise.resolve()).then(async () => {
+          if (!this.state.user || !window.supabaseClient) return;
+          const uid = this.state.user.id;
+          const pushEpoch = this._shortcutsMutationEpoch || 0;
+          const latestShortcuts = this.getDb('shortcuts');
+          const { data: existingRow } = await supabaseClient.from('user_settings').select('shortcuts').eq('user_id', uid).maybeSingle();
+          const mergedShortcuts = { ...((existingRow && existingRow.shortcuts) || {}), ...(latestShortcuts || {}) };
+          const { error } = await supabaseClient.from('user_settings').upsert({ user_id: uid, shortcuts: mergedShortcuts });
+          if (!error) {
+            if ((this._shortcutsMutationEpoch || 0) === pushEpoch) {
+              localStorage.setItem('wor_shortcuts', JSON.stringify(mergedShortcuts));
+              localStorage.removeItem('wor_shortcuts_dirty');
             }
+          } else {
+            console.warn("Shortcuts cloud sync deferred:", error);
           }
-        }
+        }).catch(err => console.error("Shortcuts push queue error:", err));
+        await this._settingsPushChain;
+      } else if (key === 'analytics') {
+        this._settingsPushChain = (this._settingsPushChain || Promise.resolve()).then(async () => {
+          if (!this.state.user || !window.supabaseClient) return;
+          const uid = this.state.user.id;
+          const pushEpoch = this._analyticsMutationEpoch || 0;
+          const deletedSegs = new Set(this._safeParseJson(localStorage.getItem('wor_deleted_loop_segments') || '[]', []));
+          const latestLocal = this.getDb('analytics');
 
-        // Upsert active favorites
-        for (const f of userFavs) {
-          const videoId = f.videoId || f.id;
-          if (videoId.startsWith('fav_')) continue; // Should not happen, but safeguard
-          await supabaseClient.from('user_history').upsert({
-            user_id: this.state.user.id,
-            video_id: videoId,
-            platform: f.platform,
-            title: f.title || 'Unknown Video',
-            is_favorite: true
-          }, { onConflict: 'user_id, video_id, platform' });
-        }
+          const runAnalyticsSync = async () => {
+            const { data: existingRow, error: selErr } = await supabaseClient.from('user_settings').select('analytics').eq('user_id', uid).maybeSingle();
+            if (selErr) return selErr;
+            const mergedAnalytics = this._mergeAnalyticsData(latestLocal, (existingRow && existingRow.analytics) || {}, deletedSegs);
+            const { error: upErr } = await supabaseClient.from('user_settings').upsert({ user_id: uid, analytics: mergedAnalytics });
+            if (upErr) return upErr;
+            if ((this._analyticsMutationEpoch || 0) === pushEpoch) {
+              localStorage.setItem('wor_analytics', JSON.stringify(mergedAnalytics));
+              if (this.state.activeTab === 'saved-loops' && typeof this.renderSavedLoopsTab === 'function') this.renderSavedLoopsTab();
+              if (this.state.activeTab === 'analytics' && typeof this.renderAnalyticsTab === 'function') this.renderAnalyticsTab();
+            }
+            return null;
+          };
+
+          let syncErr = await runAnalyticsSync();
+          if (syncErr && (syncErr.code === 'PGRST301' || (syncErr.message || '').toLowerCase().includes('jwt'))) {
+            try {
+              const { data: refData, error: refErr } = await supabaseClient.auth.refreshSession();
+              if (!refErr && refData && refData.session) syncErr = await runAnalyticsSync();
+            } catch (e) { /* ignore */ }
+          }
+
+          if (!syncErr) {
+            localStorage.setItem('wor_analytics_reconciled_v1', '1');
+            if ((this._analyticsMutationEpoch || 0) === pushEpoch) {
+              localStorage.removeItem('wor_analytics_dirty');
+              localStorage.removeItem('wor_deleted_loop_segments');
+            }
+          } else {
+            console.warn("Analytics cloud sync deferred:", syncErr);
+          }
+        }).catch(err => console.error("Analytics push queue error:", err));
+        await this._settingsPushChain;
+      } else if (key === 'instances') {
+        this._instancesPushChain = (this._instancesPushChain || Promise.resolve()).then(async () => {
+          if (!this.state.user || !window.supabaseClient) return;
+          const uid = this.state.user.id;
+          const pushEpoch = this._instancesMutationEpoch || 0;
+          const latestInstances = this.getDb('instances');
+
+          const runInstancesSync = async () => {
+            const deletedIds = new Set(this._safeParseJson(localStorage.getItem('wor_deleted_instances') || '[]', []));
+            const dirtyIds = new Set(this._safeParseJson(localStorage.getItem('wor_dirty_instance_ids') || '[]', []));
+            const isReconciled = localStorage.getItem('wor_instances_reconciled_v1') === '1';
+
+            if (deletedIds.size > 0) {
+              const { error: delErr } = await supabaseClient.from('video_instances').delete().eq('user_id', uid).in('id', Array.from(deletedIds));
+              if (delErr) return delErr;
+            }
+
+            const { data: serverInstances, error: selErr } = await supabaseClient.from('video_instances').select('*').eq('user_id', uid);
+            if (selErr) return selErr;
+            const serverMap = new Map((serverInstances || []).map(si => [si.id, si]));
+
+            const userInstList = [];
+            Object.keys(latestInstances).forEach(uuid => {
+              const inst = latestInstances[uuid];
+              if (!inst || deletedIds.has(uuid)) return;
+              if (!inst.userId || inst.userId === uid) {
+                userInstList.push({
+                  id: inst.id || uuid,
+                  user_id: uid,
+                  video_id: inst.videoId,
+                  platform: inst.platform,
+                  video_title: inst.title,
+                  settings: inst.settings || {},
+                  updated_at: inst.updatedAt || new Date().toISOString()
+                });
+              }
+            });
+
+            const toInsert = userInstList.filter(i => !serverMap.has(i.id) && (!isReconciled || dirtyIds.has(i.id)));
+            const toUpdate = userInstList.filter(i => serverMap.has(i.id) && dirtyIds.has(i.id));
+
+            if (toInsert.length > 0) {
+              const { error: insErr } = await supabaseClient.from('video_instances').insert(toInsert);
+              if (insErr) return insErr;
+            }
+            for (const inst of toUpdate) {
+              const { error: updErr } = await supabaseClient.from('video_instances')
+                .update({
+                  video_id: inst.video_id,
+                  platform: inst.platform,
+                  video_title: inst.video_title,
+                  settings: inst.settings,
+                  updated_at: inst.updated_at
+                })
+                .eq('id', inst.id)
+                .eq('user_id', uid);
+              if (updErr) return updErr;
+            }
+
+            // Pull-merge remote sessions and prune sessions deleted on another device
+            if (serverInstances && (this._instancesMutationEpoch || 0) === pushEpoch) {
+              const nextInstances = {};
+              const localNotes = this.getDb('notes');
+              let notesUpdated = false;
+              Object.keys(latestInstances).forEach(id => {
+                const inst = latestInstances[id];
+                if (inst && inst.userId && inst.userId !== uid) {
+                  nextInstances[id] = inst;
+                }
+              });
+              const updatedMap = new Map(toUpdate.map(i => [i.id, i]));
+              serverInstances.forEach(si => {
+                if (deletedIds.has(si.id)) return;
+                const upd = updatedMap.get(si.id);
+                const mergedInst = {
+                  id: si.id,
+                  videoId: upd ? upd.video_id : si.video_id,
+                  platform: upd ? upd.platform : si.platform,
+                  title: upd ? upd.video_title : si.video_title,
+                  settings: upd ? upd.settings : si.settings,
+                  userId: uid,
+                  createdAt: si.created_at,
+                  updatedAt: upd ? upd.updated_at : si.updated_at
+                };
+                nextInstances[si.id] = mergedInst;
+                if (mergedInst.settings && Array.isArray(mergedInst.settings.notes)) {
+                  if (mergedInst.settings.notes.length > 0) {
+                    localNotes[si.id] = mergedInst.settings.notes;
+                    notesUpdated = true;
+                  } else if (localNotes[si.id]) {
+                    delete localNotes[si.id];
+                    notesUpdated = true;
+                  }
+                }
+              });
+              toInsert.forEach(ins => {
+                nextInstances[ins.id] = {
+                  id: ins.id,
+                  videoId: ins.video_id,
+                  platform: ins.platform,
+                  title: ins.video_title,
+                  settings: ins.settings,
+                  userId: uid,
+                  createdAt: ins.updated_at,
+                  updatedAt: ins.updated_at
+                };
+              });
+              Object.keys(latestInstances).forEach(id => {
+                const inst = latestInstances[id];
+                if (inst && (!inst.userId || inst.userId === uid) && !nextInstances[id] && localNotes[id]) {
+                  delete localNotes[id];
+                  notesUpdated = true;
+                }
+              });
+              localStorage.setItem('wor_instances', JSON.stringify(nextInstances));
+              if (notesUpdated) localStorage.setItem('wor_notes', JSON.stringify(localNotes));
+              if (this.state.activeTab === 'saved-sessions' && typeof this.renderSavedSessionsTab === 'function') this.renderSavedSessionsTab();
+            }
+            return null;
+          };
+
+          let syncErr = await runInstancesSync();
+          if (syncErr && (syncErr.code === 'PGRST301' || (syncErr.message || '').toLowerCase().includes('jwt'))) {
+            try {
+              const { data: refData, error: refErr } = await supabaseClient.auth.refreshSession();
+              if (!refErr && refData && refData.session) syncErr = await runInstancesSync();
+            } catch (e) { /* ignore */ }
+          }
+
+          if (!syncErr) {
+            localStorage.setItem('wor_instances_reconciled_v1', '1');
+            if ((this._instancesMutationEpoch || 0) === pushEpoch) {
+              localStorage.removeItem('wor_instances_dirty');
+              localStorage.removeItem('wor_dirty_instance_ids');
+              localStorage.removeItem('wor_deleted_instances');
+            }
+          } else {
+            console.warn("Sessions cloud sync deferred (saved locally):", syncErr);
+          }
+        }).catch(err => console.error("Instances push queue error:", err));
+        await this._instancesPushChain;
+      } else if (key === 'favorites') {
+        this._favoritesPushChain = (this._favoritesPushChain || Promise.resolve()).then(async () => {
+          if (!this.state.user || !window.supabaseClient) return;
+          const uid = this.state.user.id;
+          const pushEpoch = this._favoritesMutationEpoch || 0;
+          const latestFavs = this.getDb('favorites');
+
+          const runFavSync = async () => {
+            const dirtyAdds = this._safeParseJson(localStorage.getItem('wor_dirty_fav_adds') || '{}', {});
+            const dirtyRemoves = new Set(this._safeParseJson(localStorage.getItem('wor_dirty_fav_removes') || '[]', []));
+            const isReconciled = localStorage.getItem('wor_favorites_reconciled_v1') === '1';
+
+            // 1. Set is_favorite = false ONLY for explicitly removed favorites — never wipe favorites added on another device!
+            for (const remKey of dirtyRemoves) {
+              const idx = remKey.indexOf('_');
+              if (idx === -1) continue;
+              const plat = remKey.slice(0, idx);
+              const vid = remKey.slice(idx + 1);
+              const { error: remErr } = await supabaseClient.from('user_history')
+                .update({ is_favorite: false })
+                .eq('user_id', uid)
+                .eq('platform', plat)
+                .eq('video_id', vid);
+              if (remErr) return remErr;
+            }
+
+            // 2. Build upsert list for dirty adds (plus unreconciled local favorites on initial migration)
+            const addsMap = new Map();
+            Object.keys(dirtyAdds).forEach(fk => {
+              if (!dirtyRemoves.has(fk) && dirtyAdds[fk]) addsMap.set(fk, dirtyAdds[fk]);
+            });
+            if (!isReconciled && Array.isArray(latestFavs)) {
+              latestFavs.forEach(f => {
+                if (!f || (f.userId && f.userId !== uid) || !f.platform || f.platform === 'local') return;
+                const vid = f.videoId || f.id;
+                if (!vid || String(vid).startsWith('fav_')) return;
+                const fk = `${f.platform}_${vid}`;
+                if (!dirtyRemoves.has(fk) && !addsMap.has(fk)) {
+                  addsMap.set(fk, { videoId: vid, platform: f.platform, title: f.title || 'Unknown Video' });
+                }
+              });
+            }
+
+            const upsertRows = Array.from(addsMap.values())
+              .filter(a => a && a.videoId && !String(a.videoId).startsWith('fav_') && a.platform && a.platform !== 'local')
+              .map(a => ({
+                user_id: uid,
+                video_id: a.videoId,
+                platform: a.platform,
+                title: a.title || 'Unknown Video',
+                is_favorite: true
+              }));
+
+            if (upsertRows.length > 0) {
+              const { error: upErr } = await supabaseClient.from('user_history')
+                .upsert(upsertRows, { onConflict: 'user_id, video_id, platform' });
+              if (upErr) return upErr;
+            }
+
+            // 3. Pull-merge latest server favorites so open tabs pick up favorites from other devices
+            const { data: serverFavs, error: selErr } = await supabaseClient.from('user_history')
+              .select('video_id, platform, title, last_played')
+              .eq('user_id', uid)
+              .eq('is_favorite', true);
+            if (!selErr && serverFavs && (this._favoritesMutationEpoch || 0) === pushEpoch) {
+              const otherUsersFavs = Array.isArray(latestFavs) ? latestFavs.filter(f => f && f.userId && f.userId !== uid) : [];
+              const localTimestampMap = new Map(
+                (Array.isArray(latestFavs) ? latestFavs : [])
+                  .filter(f => f && (!f.userId || f.userId === uid))
+                  .map(f => [`${f.platform}_${f.videoId || f.id}`, f.timestamp])
+              );
+              const cloudFavs = serverFavs.map(sf => ({
+                id: 'fav_' + sf.video_id,
+                userId: uid,
+                videoId: sf.video_id,
+                platform: sf.platform,
+                title: sf.title,
+                timestamp: localTimestampMap.get(`${sf.platform}_${sf.video_id}`) || sf.last_played || new Date().toISOString()
+              }));
+              localStorage.setItem('wor_favorites', JSON.stringify([...otherUsersFavs, ...cloudFavs]));
+              this.updateFavoriteButtonUI();
+              if (this.state.activeTab === 'favorites') this.renderFavoritesTab();
+            }
+            return null;
+          };
+
+          let syncErr = await runFavSync();
+          if (syncErr && (syncErr.code === 'PGRST301' || (syncErr.message || '').toLowerCase().includes('jwt'))) {
+            try {
+              const { data: refData, error: refErr } = await supabaseClient.auth.refreshSession();
+              if (!refErr && refData && refData.session) syncErr = await runFavSync();
+            } catch (e) { /* ignore */ }
+          }
+
+          if (!syncErr) {
+            localStorage.setItem('wor_favorites_reconciled_v1', '1');
+            if ((this._favoritesMutationEpoch || 0) === pushEpoch) {
+              localStorage.removeItem('wor_favorites_dirty');
+              localStorage.removeItem('wor_dirty_fav_adds');
+              localStorage.removeItem('wor_dirty_fav_removes');
+            }
+          } else {
+            console.warn("Favorites cloud sync deferred (saved locally):", syncErr);
+          }
+        }).catch(err => console.error("Favorites push queue error:", err));
+        await this._favoritesPushChain;
       }
     } catch (e) {
       console.error("Push error:", e);

@@ -1,37 +1,40 @@
 class NotesMixin {
   syncNotesToCloud(vId, notesArray) {
-    if (!this.state.user || !window.supabaseClient || !this.state.currentVideo) return;
-    
-    // Check if vId is a base video (e.g. youtube_abc123) or a session UUID
-    const isBaseVideo = vId.includes('_') && ['youtube', 'vimeo', 'dailymotion', 'soundcloud', 'twitch', 'facebook', 'mixcloud', 'wistia'].includes(vId.split('_')[0]);
-    
+    if (!vId) return;
+    const cloudPlatforms = ['youtube', 'vimeo', 'dailymotion', 'soundcloud', 'twitch', 'facebook', 'mixcloud', 'wistia', 'loom', 'html5'];
+    const parts = vId.split('_');
+    if (parts[0] === 'local') return;
+    const isBaseVideo = vId.includes('_') && cloudPlatforms.includes(parts[0]);
+
     if (isBaseVideo) {
-      const platform = this.state.currentPlatform;
-      const videoId = this.state.currentVideo.id;
-      
-      supabaseClient.from('user_history').upsert({
+      if (!this.state.user || !window.supabaseClient) return;
+      const platform = parts[0];
+      const videoId = parts.slice(1).join('_');
+      const notesDb = this.getDb('notes');
+      const knownTitle = (notesDb.__titles && notesDb.__titles[vId]) ||
+        (this.state.currentVideo && this.state.currentVideo.id === videoId ? this.state.currentVideo.title : '') ||
+        '';
+      const payload = {
         user_id: this.state.user.id,
         video_id: videoId,
         platform: platform,
-        title: this.state.currentVideo.title || '',
-        notes_data: notesArray,
-        last_played: new Date().toISOString()
-      }, { onConflict: 'user_id, video_id, platform' }).then(({ error }) => {
+        notes_data: Array.isArray(notesArray) ? notesArray : []
+      };
+      if (knownTitle && knownTitle !== 'Loading title...') {
+        payload.title = knownTitle;
+      }
+      supabaseClient.from('user_history').upsert(payload, { onConflict: 'user_id, video_id, platform' }).then(({ error }) => {
         if (error && typeof DEBUG_MODE !== 'undefined' && DEBUG_MODE) console.error("Notes Data Sync Error:", error);
       });
     } else {
-      // It's a session UUID! We need to update the session in wor_instances and trigger a cloud sync for instances.
+      // Session UUID: update session in wor_instances via saveDb so dirty/tombstone sync handles it
       try {
-        const localInstances = JSON.parse(localStorage.getItem('wor_instances') || '{}');
+        const localInstances = this.getDb('instances');
         if (localInstances[vId]) {
           if (!localInstances[vId].settings) localInstances[vId].settings = {};
-          localInstances[vId].settings.notes = notesArray;
+          localInstances[vId].settings.notes = Array.isArray(notesArray) ? notesArray : [];
           localInstances[vId].updatedAt = new Date().toISOString();
-          localStorage.setItem('wor_instances', JSON.stringify(localInstances));
-          
-          if (typeof app !== 'undefined' && app.pushToSupabase) {
-            app.pushToSupabase('instances', localInstances);
-          }
+          this.saveDb('instances', localInstances);
         }
       } catch (e) {
         if (typeof DEBUG_MODE !== 'undefined' && DEBUG_MODE) console.error("Failed to sync session notes:", e);
@@ -134,7 +137,7 @@ class NotesMixin {
     if (!notes[vId]) notes[vId] = [];
     
     const noteObj = {
-      id: Date.now().toString(),
+      id: Date.now().toString() + '_' + Math.random().toString(36).slice(2, 6),
       time: Math.floor(time),
       text: text
     };
@@ -188,7 +191,7 @@ class NotesMixin {
         this.syncNotesToCloud(vId, db[vId]);
         
         if (window.supabaseClient && this.state.user) {
-          const isBaseVid = vId.includes('_') && ['youtube', 'vimeo', 'dailymotion', 'soundcloud', 'twitch', 'facebook', 'mixcloud', 'wistia'].includes(vId.split('_')[0]);
+          const isBaseVid = vId.includes('_') && ['youtube', 'vimeo', 'dailymotion', 'soundcloud', 'twitch', 'facebook', 'mixcloud', 'wistia', 'loom', 'html5'].includes(vId.split('_')[0]);
           if (isBaseVid) {
             window.supabaseClient.from('notes').delete()
               .eq('id', noteId)
@@ -324,7 +327,7 @@ class NotesMixin {
       this.syncNotesToCloud(vId, db[vId]);
       
       if (window.supabaseClient && this.state.user) {
-        const isBaseVid = vId.includes('_') && ['youtube', 'vimeo', 'dailymotion', 'soundcloud', 'twitch', 'facebook', 'mixcloud', 'wistia'].includes(vId.split('_')[0]);
+        const isBaseVid = vId.includes('_') && ['youtube', 'vimeo', 'dailymotion', 'soundcloud', 'twitch', 'facebook', 'mixcloud', 'wistia', 'loom', 'html5'].includes(vId.split('_')[0]);
         if (isBaseVid) {
           const noteIds = notesToDelete.map(n => n.id);
           window.supabaseClient.from('notes').delete()
@@ -342,7 +345,10 @@ class NotesMixin {
   }
 
   renderNotes() {
-    if (!this.state.currentVideo) return;
+    if (!this.state.currentVideo) {
+      this.renderActiveNotesSummary(this.getDb('notes'), null);
+      return;
+    }
     const vId = this.state.currentInstanceId || `${this.state.currentPlatform}_${this.state.currentVideo.id}`;
     const db = this.getDb('notes');
     let notes = db[vId] || [];
@@ -441,12 +447,13 @@ class NotesMixin {
     listEl.innerHTML = '';
     
     const localInstances = JSON.parse(localStorage.getItem('wor_instances') || '{}');
-    const validPlatforms = ['youtube', 'vimeo', 'dailymotion', 'soundcloud', 'twitch', 'facebook', 'mixcloud', 'wistia'];
+    const validPlatforms = ['youtube', 'vimeo', 'dailymotion', 'soundcloud', 'twitch', 'facebook', 'mixcloud', 'wistia', 'loom', 'html5', 'local'];
+    const myUserId = this.state && this.state.user ? this.state.user.id : 'guest';
     
     const videoGroups = {};
     
     for (const key of Object.keys(db)) {
-      if (key === '__titles' || !Array.isArray(db[key]) || db[key].length === 0) continue;
+      if (key === '__titles' || key === '__thumbnails' || !Array.isArray(db[key]) || db[key].length === 0) continue;
       
       let platform, videoId, baseKey, sessionName, isBase;
       const parts = key.split('_');
@@ -461,6 +468,9 @@ class NotesMixin {
         const instance = localInstances[key];
         if (!instance || !instance.platform || !instance.videoId) {
            continue; // orphaned session notes, hide them for now
+        }
+        if (instance.userId && instance.userId !== myUserId) {
+           continue; // foreign shared session notes cached locally
         }
         platform = instance.platform;
         videoId = instance.videoId;
@@ -485,7 +495,7 @@ class NotesMixin {
             title = hItem.title;
             if (!db.__titles) db.__titles = {};
             db.__titles[baseKey] = title;
-            this.saveDb('notes', db);
+            try { localStorage.setItem('wor_notes', JSON.stringify(db)); } catch (e) { /* ignore */ }
           } else if (localInstances[key] && localInstances[key].videoTitle) {
             title = localInstances[key].videoTitle;
           } else {
@@ -606,19 +616,17 @@ class NotesMixin {
       if (db.__titles && db.__titles[vId]) delete db.__titles[vId];
       this.saveDb('notes', db);
       
-      // If vId is a session UUID, also clear notes from wor_instances and sync to cloud
-      const validPlatforms = ['youtube', 'vimeo', 'dailymotion', 'soundcloud', 'twitch', 'facebook', 'mixcloud', 'wistia'];
+      const validPlatforms = ['youtube', 'vimeo', 'dailymotion', 'soundcloud', 'twitch', 'facebook', 'mixcloud', 'wistia', 'loom', 'html5', 'local'];
       const isBaseVid = vId.includes('_') && validPlatforms.includes(vId.split('_')[0]);
-      if (!isBaseVid) {
+      if (isBaseVid) {
+        this.syncNotesToCloud(vId, []);
+      } else {
         try {
-          const localInstances = JSON.parse(localStorage.getItem('wor_instances') || '{}');
+          const localInstances = this.getDb('instances');
           if (localInstances[vId] && localInstances[vId].settings) {
             localInstances[vId].settings.notes = [];
             localInstances[vId].updatedAt = new Date().toISOString();
-            localStorage.setItem('wor_instances', JSON.stringify(localInstances));
-            if (typeof app !== 'undefined' && app.pushToSupabase) {
-              app.pushToSupabase('instances', localInstances);
-            }
+            this.saveDb('instances', localInstances);
           }
         } catch (e) {
           if (typeof DEBUG_MODE !== 'undefined' && DEBUG_MODE) console.error("Failed to clear session notes from cloud:", e);

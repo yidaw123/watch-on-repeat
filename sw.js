@@ -1,4 +1,4 @@
-const CACHE_NAME = 'watchonrepeat-v12';
+const CACHE_NAME = 'watchonrepeat-v13';
 const urlsToCache = [
   './',
   './index.html',
