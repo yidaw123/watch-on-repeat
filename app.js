@@ -288,6 +288,8 @@ class WatchOnRepeat {
   }
 
   setupNetworkListeners() {
+    if (this._networkListenersAttached) return;
+    this._networkListenersAttached = true;
     window.addEventListener('online', () => {
       this.state.isOffline = false;
       this.showToast('Back online! Reconnecting...', 'wifi');
@@ -516,6 +518,7 @@ class WatchOnRepeat {
     }
 
     this.setupEventListeners();
+    this.setupNetworkListeners();
     this.loadSDKs();
     this.generateBookmarklet();
     this.initHotkeys();
@@ -1700,6 +1703,9 @@ class WatchOnRepeat {
       if (this.state.players.dailymotion && typeof this.state.players.dailymotion.cleanup === 'function') {
         try { this.state.players.dailymotion.cleanup(); } catch(e) {}
       }
+      if (this.state.players.loom && typeof this.state.players.loom._cleanup === 'function') {
+        try { this.state.players.loom._cleanup(); } catch(e) {}
+      }
       if (this.state.players.wistia && typeof this.state.players.wistia.remove === 'function') {
         try { this.state.players.wistia.remove(); } catch(e) {}
       }
@@ -1736,6 +1742,9 @@ class WatchOnRepeat {
         twitch: null,
         soundcloud: null,
         wistia: null,
+        facebook: null,
+        mixcloud: null,
+        loom: null,
         local: null
       };
     }
@@ -2496,11 +2505,8 @@ class WatchOnRepeat {
     
     // If we're inside a specific instance, auto-save to that instance!
     if (this.state.currentInstanceId) {
-       if (this.isForeignSession()) {
-         if (this.state.isReadOnlyShared) return;
-       } else {
+       if (!this.isForeignSession()) {
          this.saveInstance(false, { silent: true });
-         return;
        }
        return;
     }
@@ -5260,7 +5266,7 @@ class WatchOnRepeat {
   applyTimeMask(input, onChangeCallback) {
     input.onfocus = function() {
       if (this._cascadingTime) return;
-      setTimeout(() => this.select(), 10);
+      setTimeout(() => { if (!this._cascadingTime) this.select(); }, 10);
     };
     
     input.oninput = function(e) {
@@ -5326,7 +5332,7 @@ class WatchOnRepeat {
     const inputs = group.querySelectorAll('input');
     inputs.forEach((input, index) => {
       input.addEventListener('focus', function() {
-        setTimeout(() => this.select(), 10);
+        setTimeout(() => { if (!this._cascadingTime) this.select(); }, 10);
       });
       
       input.addEventListener('input', function(e) {
@@ -5760,6 +5766,8 @@ class WatchOnRepeat {
     const setupFB = () => {
       if (window.FB && window.FB.XFBML) {
         window.FB.XFBML.parse(this.elements.playerContainer);
+        if (this._fbXfbmlSubscribed) return;
+        this._fbXfbmlSubscribed = true;
         window.FB.Event.subscribe('xfbml.ready', (msg) => {
           if (msg.type === 'video') {
             const player = msg.instance;
