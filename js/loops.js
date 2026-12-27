@@ -10,7 +10,8 @@ class LoopsMixin {
   }
 
   fineTuneLoop(point, amount, segIndex = null) {
-    
+    if (!this.state.currentVideo) return;
+    const MIN_GAP = 0.2;
     let target = this.state.abLoop;
     if (segIndex !== null && this.state.abLoop.multiSegments && this.state.abLoop.multiSegments[segIndex]) {
       const startEl = document.getElementById(`multi-start-${segIndex}`);
@@ -25,13 +26,11 @@ class LoopsMixin {
          let newEnd = currentEnd;
          
          if (point === 'start') {
-           newStart = Math.max(0, newStart + amount);
-           if (newStart > newEnd) newStart = newEnd;
+           newStart = Math.max(0, Math.min(newStart + amount, Math.max(0, newEnd - MIN_GAP)));
            startEl._cascadingTime.setValue(newStart);
            if (startEl._cascadingTime.onChange) startEl._cascadingTime.onChange(newStart, startEl);
          } else {
-           newEnd = Math.min(this.state.currentVideoDuration || 3600, newEnd + amount);
-           if (newEnd < newStart) newEnd = newStart;
+           newEnd = Math.max(newStart + MIN_GAP, Math.min(this.state.currentVideoDuration || 3600, newEnd + amount));
            endEl._cascadingTime.setValue(newEnd);
            if (endEl._cascadingTime.onChange) endEl._cascadingTime.onChange(newEnd, endEl);
          }
@@ -45,22 +44,25 @@ class LoopsMixin {
       }
     }
     
-    let newStart = target.start;
-    let newEnd = target.end;
+    let newStart = target.start || 0;
+    let newEnd = target.end || 0;
+    if (newEnd <= 0) {
+      newEnd = this.state.currentVideoDuration || 0;
+      if (newEnd <= 0) return;
+      target.end = newEnd;
+    }
     
     if (point === 'start') {
-      newStart = Math.max(0, newStart + amount);
-      if (newStart >= newEnd) newStart = newEnd - 0.1;
+      newStart = Math.max(0, Math.min(newStart + amount, Math.max(0, newEnd - MIN_GAP)));
       target.start = newStart;
       this.elements.abStart.value = this.formatTime(newStart);
       this.seekToTime(newStart);
     } else {
-      let maxTime = this.state.currentVideoDuration || newEnd;
-      newEnd = Math.min(maxTime, newEnd + amount);
-      if (newEnd <= newStart) newEnd = newStart + 0.1;
+      let maxTime = this.state.currentVideoDuration || Math.max(newEnd, newStart + MIN_GAP);
+      newEnd = Math.max(newStart + MIN_GAP, Math.min(maxTime, newEnd + amount));
       target.end = newEnd;
       this.elements.abEnd.value = this.formatTime(newEnd);
-      this.seekToTime(newEnd - 0.5);
+      this.seekToTime(Math.max(0, newEnd - 0.5));
     }
     
     if (this.updateTimelineUI) this.updateTimelineUI();
@@ -244,6 +246,7 @@ class LoopsMixin {
     if (validSegmentsCount === 0) {
       const start = this.state.abLoop.start || 0;
       const end = this.state.abLoop.end || this.state.currentVideoDuration || 0;
+      if (end <= start + 0.05) return;
       if (end > 0 && t >= end - 0.05) {
         if (!this.state.abLoop.isLoopSeeking) {
           this.state.abLoop.isLoopSeeking = true;
@@ -268,15 +271,20 @@ class LoopsMixin {
     }
     
     const seg = segments[currentSegIndex];
+    if (seg.end <= (seg.start || 0) + 0.05) return;
     
     const now = Date.now();
-    if (this.state.abLoop.lastLoopAdvance && now - this.state.abLoop.lastLoopAdvance < 100) {
+    if (this.state.abLoop.lastLoopAdvance && now - this.state.abLoop.lastLoopAdvance < 350) {
       return;
     }
     
     // NEW LOGIC
     // 1. Is 't' inside ANY valid segment?
-    const activeSegIndex = segments.findIndex(s => s.start !== null && s.end !== null && t >= s.start && t < s.end);
+    const activeSegIndex = segments.findIndex(s => {
+      if (s.start === null || s.end === null || s.end <= s.start + 0.05) return false;
+      const endCheck = (s.end - s.start > 0.15) ? (s.end - 0.05) : s.end;
+      return t >= s.start && t < endCheck;
+    });
     
     if (activeSegIndex !== -1) {
       if (activeSegIndex !== currentSegIndex) {
@@ -352,6 +360,10 @@ class LoopsMixin {
       nextIndex = segments.findIndex(s => s.start !== null && s.end !== null);
       
       if (this.incrementLoops()) return true;
+    }
+    if (nextIndex === -1 || !segments[nextIndex]) {
+      this.seekToTime(this.state.abLoop.start || 0);
+      return false;
     }
     
     this.state.abLoop.currentSegmentIndex = nextIndex;
@@ -792,6 +804,7 @@ class LoopsMixin {
             <option style="color: #000; background: #fff;" value="1.5" ${speedValue == 1.5 ? 'selected' : ''}>1.5x</option>
             <option style="color: #000; background: #fff;" value="1.75" ${speedValue == 1.75 ? 'selected' : ''}>1.75x</option>
             <option style="color: #000; background: #fff;" value="2" ${speedValue == 2 ? 'selected' : ''}>2x</option>
+            ${![0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2].some(v => Math.abs(v - Number(speedValue)) < 0.001) ? `<option style="color: #000; background: #fff;" value="${Number(speedValue)}" selected>${Number(speedValue).toFixed(2)}x</option>` : ''}
           </select>
         </div>
       `;

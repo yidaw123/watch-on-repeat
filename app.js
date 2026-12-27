@@ -355,8 +355,14 @@ class WatchOnRepeat {
     const provider = user.app_metadata?.provider || 'Email';
 
     if (window.supabaseClient) {
-      const { data } = await supabaseClient.from('users').select('*').eq('id', user.id).single();
-      if (data) {
+      const { data, error: userSelectErr } = await supabaseClient.from('users').select('*').eq('id', user.id).single();
+      if (userSelectErr && userSelectErr.code !== 'PGRST116') {
+        console.warn("Transient error loading user profile; preserving cached tier:", userSelectErr);
+        const cachedUser = this.getDb('users').find(u => u && (u.id === user.id || u.email === user.email));
+        tier = (cachedUser && cachedUser.tier) || user.user_metadata?.tier || 'free';
+        subscriptionEndDate = cachedUser ? cachedUser.subscriptionEndDate : null;
+        cancelAtPeriodEnd = cachedUser ? Boolean(cachedUser.cancelAtPeriodEnd) : false;
+      } else if (data) {
         tier = data.tier;
         subscriptionEndDate = data.subscription_end_date;
         cancelAtPeriodEnd = data.cancel_at_period_end;
@@ -494,6 +500,11 @@ class WatchOnRepeat {
               }
             }
           } else if (event === 'SIGNED_OUT') {
+            this._playlistsHydrated = false;
+            if (typeof this.clearUnscopedAccountCaches === 'function') {
+              this.clearUnscopedAccountCaches();
+            }
+            localStorage.removeItem('wor_last_user_id');
             this.state.isSyncedFromSupabase = false;
             this.state.user = null;
             this.updateUserUI();
@@ -881,6 +892,16 @@ class WatchOnRepeat {
     }
 
     if (videoId) {
+      if (videoId && (!isNaN(start) || !isNaN(end) || !isNaN(rate))) {
+        this.state.pendingDeepLink = {
+          videoId,
+          start: !isNaN(start) ? Math.max(0, start) : null,
+          end: !isNaN(end) ? Math.max(0, end) : null,
+          rate: !isNaN(rate) ? rate : null
+        };
+      } else {
+        this.state.pendingDeepLink = null;
+      }
       if (segmentsParam || notesParam) {
         this.handleSharedPayload(videoId, platform, segmentsParam, notesParam);
       }
@@ -1078,41 +1099,33 @@ class WatchOnRepeat {
         document.getElementById('is-public-session').checked = !!settings.isPublic;
       }
       
-      // Inject settings into URL params silently so loadVideo picks them up
-      const url = new URL(window.location);
-      url.searchParams.set('v', instance.videoId);
-      url.searchParams.set('p', instance.platform);
-      
-      if (settings.start !== undefined) url.searchParams.set('start', settings.start);
-      if (settings.end !== undefined) url.searchParams.set('end', settings.end);
-      if (settings.playbackRate !== undefined) url.searchParams.set('rate', settings.playbackRate);
-      
-      if (settings.multiSegments && settings.multiSegments.length > 0) {
-        const segs = settings.multiSegments.map(s => `${s.start}-${s.end}@${s.speed || 1}`).join(',');
-        url.searchParams.set('segments', segs);
-      }
-      
+      const isForeignInst = instance.userId && instance.userId !== 'guest' && (!this.state.user || instance.userId !== this.state.user.id);
+      const hasProData = (Array.isArray(settings.multiSegments) && settings.multiSegments.length > 1) ||
+        (Array.isArray(settings.notes) && settings.notes.length > 3);
       if (settings.notes && settings.notes.length > 0) {
         try {
           const notesDb = safeJSONParse(localStorage.getItem('wor_notes') || '{}', {});
           notesDb[uuid] = settings.notes;
           localStorage.setItem('wor_notes', JSON.stringify(notesDb));
-        } catch(e){}
+        } catch (e) { /* ignore */ }
       }
-      
-      // Remove the instance parameter so handleRouting doesn't recursively reload it
-      url.searchParams.delete('instance');
-      
-      window.history.replaceState({}, '', url);
-      this.handleRouting(); // Re-trigger with injected parameters
-      
-      // Reset read-only state since this is the user's own session, not a shared link
-      this.state.isReadOnlyShared = false;
-      
-      // Populate session name input and update button visibility
+      this.state.isReadOnlyShared = Boolean(isForeignInst && this.getUserTier() === 'free' && hasProData);
+      this.state.sharedSegmentsToLoad = null;
+      this.state.pendingDeepLink = null;
+      const directInstUrl = new URL(window.location);
+      directInstUrl.search = `?instance=${encodeURIComponent(uuid)}`;
+      window.history.replaceState({}, '', directInstUrl);
+      this.state.isLoadingInstance = true;
+      this.state.currentInstanceId = uuid;
+      try {
+        await this.loadVideo(instance.videoId, instance.platform);
+      } finally {
+        this.state.isLoadingInstance = false;
+      }
       if (this.elements.loopNameInput) this.elements.loopNameInput.value = instance.title || '';
       this.updateSessionButtonsUI();
-      
+      if (typeof this.renderNotes === 'function') this.renderNotes();
+      return;
     } catch (e) {
       if (DEBUG_MODE) console.error("Error loading instance", e);
       this.showToast("Failed to load instance", "alert-circle");
@@ -1249,7 +1262,8 @@ class WatchOnRepeat {
     }
   }
 
-  async saveInstance(forceNewSession = false) {
+  async saveInstance(forceNewSession = false, options = {}) {
+    const isSilent = Boolean(options && options.silent);
     if (!this.state.currentVideo) {
       this.showToast("No video loaded", "alert-circle");
       return;
@@ -1294,6 +1308,7 @@ class WatchOnRepeat {
       start: this.state.abLoop.start,
       end: this.state.abLoop.end,
       playbackRate: this.state.playbackRate,
+      isMultiSegment: Boolean(this.state.isMultiSegment),
       multiSegments: this.state.abLoop.multiSegments || [],
       notes: (this.getDb('notes')[this.state.currentInstanceId || `${this.state.currentPlatform}_${this.state.currentVideo.id}`] || []),
       isPublic: document.getElementById('is-public-session') ? document.getElementById('is-public-session').checked : false
@@ -1303,6 +1318,7 @@ class WatchOnRepeat {
     const sessionTitle = customName || this.state.currentVideo.title;
 
     // ALSO SAVE TO SAVED LOOPS TAB (analytics.segments) so they appear in the UI
+    if (!isSilent) {
     const analyticsDb = this.getDb('analytics');
     const vId = `${this.state.currentPlatform}_${this.state.currentVideo.id}`;
     let segmentsToSave = [];
@@ -1336,6 +1352,7 @@ class WatchOnRepeat {
     });
     this.saveDb('analytics', analyticsDb);
 
+    }
     const instance = {
       id: uuid,
       userId: this.state.user ? this.state.user.id : 'guest',
@@ -1373,9 +1390,9 @@ class WatchOnRepeat {
     
     if (this.elements.loopNameInput) this.elements.loopNameInput.value = sessionTitle;
     
-    if (typeof gtag === 'function') gtag('event', 'save_session');
+    if (!isSilent && typeof gtag === 'function') gtag('event', 'save_session');
     
-    this.showToast(`Session "${sessionTitle}" saved successfully`, "check-circle");
+    if (!isSilent) this.showToast(`Session "${sessionTitle}" saved successfully`, "check-circle");
     this.state.currentInstanceId = uuid;
     this.updateSessionButtonsUI();
     
@@ -1955,7 +1972,16 @@ class WatchOnRepeat {
   }
 
   async  loadVideo(id, platform = 'youtube') {
-    if (platform !== 'local' && !/^[a-zA-Z0-9_\-\.]+$/.test(id)) {
+    const isValidPlatformId = (plat, vid) => {
+      if (!vid || typeof vid !== 'string') return false;
+      if (/[<>"'`]|javascript:/i.test(vid)) return false;
+      if (plat === 'local') return true;
+      if (plat === 'twitch') return /^(?:video|clip|channel)=[a-zA-Z0-9_-]+$/.test(vid);
+      if (plat === 'soundcloud' || plat === 'mixcloud') return /^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(vid);
+      if (plat === 'html5') return /^https?:\/\/[^\s"'<>`]+$/i.test(vid);
+      return /^[a-zA-Z0-9_\-\.]+$/.test(vid);
+    };
+    if (!isValidPlatformId(platform, id)) {
         if (DEBUG_MODE) console.error("Blocked invalid video ID:", id);
         this.showToast("Invalid video ID format", "alert-circle");
         return;
@@ -2021,10 +2047,20 @@ class WatchOnRepeat {
     this.state.currentVideoDuration = 0;
     this.state.historyLoaded = false;
     
-    // Reset playback speed so it doesn't bleed over from previous videos
-    if (this.state.playbackRate !== 1) {
+    // Reset gradual tempo and playback speed so it doesn't bleed over from previous videos
+    this.state.isAutoTempoEnabled = false;
+    const tempoCheckboxEl = document.getElementById('auto-tempo-checkbox');
+    if (tempoCheckboxEl) tempoCheckboxEl.checked = false;
+    if (this.state.pendingDeepLink && this.state.pendingDeepLink.videoId !== id) {
+      this.state.pendingDeepLink = null;
+    }
+    const _skipSpeedReset = Boolean(this.state.isLoadingInstance || (this.state.pendingDeepLink && this.state.pendingDeepLink.videoId === id && this.state.pendingDeepLink.rate !== null));
+    if (this.state.pendingDeepLink && this.state.pendingDeepLink.videoId === id && this.state.pendingDeepLink.rate !== null) {
+      this.setPlaybackSpeed(this.state.pendingDeepLink.rate, true);
+    } else if (!_skipSpeedReset && this.state.playbackRate !== 1) {
       this.setPlaybackSpeed(1, true);
     }
+    // Replaced legacy unconditional speed reset with deep-link/instance-aware check above.
 
     if (window.supabaseClient) {
       const promises = [
@@ -2046,7 +2082,7 @@ class WatchOnRepeat {
       if (this.state.user) {
         const fetchHistoryWithRetry = (retries = 3, delay = 5000) => {
           return supabaseClient.from('user_history')
-            .select('loops_count')
+            .select('loops_count, saved_loop_data')
             .eq('user_id', this.state.user.id)
             .eq('video_id', id)
             .eq('platform', platform)
@@ -2082,6 +2118,20 @@ class WatchOnRepeat {
                 if (idx !== -1) {
                   historyDb[idx].loopsCount = data.loops_count || 0;
                   this.saveDb('history', historyDb);
+                }
+                if (data.saved_loop_data && this.state.currentVideo && this.state.currentVideo.id === id) {
+                  const dirtyLoops = safeJSONParse(localStorage.getItem('wor_dirty_saved_loops') || '{}', {});
+                  if (!dirtyLoops[id] && !this.state.currentInstanceId && !this.state.isViewingSharedSegments && !this.state.pendingDeepLink) {
+                    const savedLoops = safeJSONParse(localStorage.getItem('wor_saved_loops') || '{}', {});
+                    const localLoop = savedLoops[id];
+                    const localTs = Number(localLoop && localLoop.updatedAt) || 0;
+                    const cloudTs = Number(data.saved_loop_data.updatedAt) || 0;
+                    if (!localLoop || cloudTs > localTs) {
+                      savedLoops[id] = data.saved_loop_data;
+                      localStorage.setItem('wor_saved_loops', JSON.stringify(savedLoops));
+                      this.loadLoopData(id);
+                    }
+                  }
                 }
                 this.updateStatsUI();
               }
@@ -2317,6 +2367,11 @@ class WatchOnRepeat {
     if (this.elements.playbackSpeed) {
       if (platform === 'twitch' || platform === 'soundcloud' || platform === 'facebook' || platform === 'mixcloud' || platform === 'loom') {
         this.elements.playbackSpeed.disabled = true;
+        const autoTempoEl = document.getElementById('auto-tempo-checkbox');
+        if (autoTempoEl) {
+          autoTempoEl.checked = false;
+          autoTempoEl.disabled = true;
+        }
         
         let platName = platform;
         if (platform === 'twitch') platName = 'Twitch';
@@ -2332,6 +2387,8 @@ class WatchOnRepeat {
         }
       } else {
         this.elements.playbackSpeed.disabled = false;
+        const autoTempoEl = document.getElementById('auto-tempo-checkbox');
+        if (autoTempoEl) autoTempoEl.disabled = false;
         this.elements.playbackSpeed.title = "";
       }
     }
@@ -2439,7 +2496,12 @@ class WatchOnRepeat {
     
     // If we're inside a specific instance, auto-save to that instance!
     if (this.state.currentInstanceId) {
-       this.saveInstance();
+       if (this.isForeignSession()) {
+         if (this.state.isReadOnlyShared) return;
+       } else {
+         this.saveInstance(false, { silent: true });
+         return;
+       }
        return;
     }
 
@@ -2459,11 +2521,14 @@ class WatchOnRepeat {
     localStorage.setItem('wor_saved_loops', JSON.stringify(savedLoops));
 
     const loopPlatform = this.state.currentVideo.platform || this.state.currentPlatform;
+    const _rawLoopTitle = (this.state.currentVideo && this.state.currentVideo.title && this.state.currentVideo.title !== 'Loading title...') ? this.state.currentVideo.title : '';
+    const _histMatch = this.getDb('history').find(h => h && h.videoId === id && h.platform === loopPlatform && (!this.state.user || h.userId === this.state.user.id));
+    const _cleanLoopTitle = _rawLoopTitle || ((_histMatch && _histMatch.title && _histMatch.title !== 'Loading title...') ? _histMatch.title : '');
     if (this.state.user && loopPlatform && loopPlatform !== 'local') {
       const dirtySavedLoops = safeJSONParse(localStorage.getItem('wor_dirty_saved_loops') || '{}', {});
       dirtySavedLoops[id] = {
         platform: loopPlatform,
-        title: this.state.currentVideo.title || '',
+        title: _cleanLoopTitle,
         updatedAt: savedLoops[id].updatedAt
       };
       localStorage.setItem('wor_dirty_saved_loops', JSON.stringify(dirtySavedLoops));
@@ -2473,7 +2538,7 @@ class WatchOnRepeat {
         user_id: this.state.user.id,
         video_id: id,
         platform: this.state.currentVideo.platform || this.state.currentPlatform,
-        title: this.state.currentVideo.title || '',
+        ...(_cleanLoopTitle ? { title: _cleanLoopTitle } : {}),
         ...(this.state.historyLoaded ? { loops_count: this.state.currentLifetimeLoops || 0 } : {}),
         saved_loop_data: savedLoops[id],
         last_played: new Date().toISOString()
@@ -2504,12 +2569,37 @@ class WatchOnRepeat {
         this.state.abLoop.end = instance.settings.end || dur;
         if (dur > 0 && this.state.abLoop.end > dur) this.state.abLoop.end = dur;
         this.state.abLoop.multiSegments = instance.settings.multiSegments || [];
-        this.state.isMultiSegment = this.state.abLoop.multiSegments.length > 0;
+        this.state.sharedSegmentsToLoad = null;
+        this.state.isMultiSegment = instance.settings.isMultiSegment !== undefined ? Boolean(instance.settings.isMultiSegment) : (this.state.abLoop.multiSegments.length > 0);
         this.state.abLoop.active = true;
+        const multiCbEl = document.getElementById('multi-segment-checkbox');
+        if (multiCbEl) multiCbEl.checked = this.state.isMultiSegment;
+        const instSegSpeed = (this.state.isMultiSegment && this.state.abLoop.multiSegments[0] && this.state.abLoop.multiSegments[0].speed) ? this.state.abLoop.multiSegments[0].speed : (instance.settings.playbackRate || 1);
+        this.setPlaybackSpeed(instSegSpeed, true);
+        if (this.elements.abStart) this.elements.abStart.value = this.formatTime(this.state.abLoop.start);
+        if (this.elements.abEnd) this.elements.abEnd.value = this.formatTime(this.state.abLoop.end);
+        if (this.updateTimelineUI) this.updateTimelineUI();
+        if (typeof this.renderMultiSegments === 'function') this.renderMultiSegments();
         return;
       }
     }
-
+    if (this.state.pendingDeepLink && this.state.pendingDeepLink.videoId === id) {
+      const dl = this.state.pendingDeepLink;
+      const startVal = dl.start !== null ? dl.start : 0;
+      let endVal = dl.end !== null ? dl.end : dur;
+      if (dur > 0 && (endVal <= 0 || endVal > dur)) endVal = dur;
+      if (endVal > 0 && endVal <= startVal + 0.2 && dur > startVal + 0.2) endVal = Math.min(dur, startVal + 0.2);
+      this.state.abLoop.start = startVal;
+      this.state.abLoop.end = endVal;
+      this.state.abLoop.active = endVal > startVal;
+      if (dl.rate !== null) this.setPlaybackSpeed(dl.rate, true);
+      if (this.elements.abStart) this.elements.abStart.value = this.formatTime(this.state.abLoop.start);
+      if (this.elements.abEnd) this.elements.abEnd.value = this.formatTime(this.state.abLoop.end);
+      if (this.updateTimelineUI) this.updateTimelineUI();
+      if (typeof this.renderMultiSegments === 'function') this.renderMultiSegments();
+      if (dur > 0) this.state.pendingDeepLink = null;
+      return;
+    }
     const savedLoops = safeJSONParse(localStorage.getItem('wor_saved_loops') || '{}', {});
     const data = savedLoops[id];
     
@@ -2567,20 +2657,24 @@ class WatchOnRepeat {
       }
     }
 
-    // Heal any corrupted segments
+    // Heal any corrupted segments (persist locally only without bumping updatedAt or overwriting cloud loops)
+    let didHeal = false;
     if (this.state.abLoop.multiSegments.length > 0 && dur > 0) {
       this.state.abLoop.multiSegments.forEach((seg, index) => {
         if (seg.start === null && seg.end === null) return; // Leave placeholders alone
         
         if (index === 0 && seg.start === null) {
           seg.start = 0;
+          didHeal = true;
         }
         if (seg.end === null || seg.end <= 0) {
           // Only heal null end if start is not null
           seg.end = dur;
+          didHeal = true;
         }
         if (seg.end > dur) {
           seg.end = dur;
+          didHeal = true;
         }
       });
     }
@@ -2599,11 +2693,10 @@ class WatchOnRepeat {
       this.renderMultiSegments();
     }
     
-    // Override button has been removed to reduce confusion with Save Session
-
-    // Re-save to clean up any corrupted data in localStorage ONLY if we aren't viewing a shared read-only link
-    if (!this.state.isReadOnlyShared && (data || this.state.abLoop.multiSegments.length > 0)) {
-      this.saveLoopData();
+    if (didHeal && data && !this.state.isReadOnlyShared && !this.state.isViewingSharedSegments) {
+      data.multiSegments = this.state.abLoop.multiSegments;
+      savedLoops[id] = data;
+      localStorage.setItem('wor_saved_loops', JSON.stringify(savedLoops));
     }
   }
 
@@ -2981,7 +3074,7 @@ class WatchOnRepeat {
 
             this.showToast("Failed to load YouTube video", "alert-circle");
             
-            const container = document.getElementById('youtube-container');
+            const container = document.getElementById('player-iframe-container') || document.getElementById('youtube-container');
             if (container) {
               container.innerHTML = `
                 <div style="display:flex; flex-direction:column; align-items:center; justify-content:center; height:100%; width:100%; background:var(--bg-card); color:var(--text-secondary); padding:2rem; text-align:center; border-radius:12px; border:1px solid rgba(255,255,255,0.05);">
@@ -5166,16 +5259,19 @@ class WatchOnRepeat {
 
   applyTimeMask(input, onChangeCallback) {
     input.onfocus = function() {
+      if (this._cascadingTime) return;
       setTimeout(() => this.select(), 10);
     };
     
     input.oninput = function(e) {
+      if (this._cascadingTime) return;
       this.value = this.value.replace(/[^\d:.]/g, '');
     };
 
     if (onChangeCallback) {
-      input.onchange = onChangeCallback;
+      input.onchange = (...args) => { if (!input._cascadingTime) onChangeCallback(...args); };
       input.onblur = () => {
+        if (input._cascadingTime) return;
         const parsed = this.parseTime(input.value);
         input.value = this.formatTime(parsed);
       };
@@ -5326,11 +5422,11 @@ class WatchOnRepeat {
               }
             } else {
               if (handleType === 'start') {
-                let maxStart = (this.state.abLoop.end !== null && this.state.abLoop.end > 0) ? this.state.abLoop.end : duration;
+                let maxStart = Math.max(0, ((this.state.abLoop.end !== null && this.state.abLoop.end > 0) ? this.state.abLoop.end : duration) - 0.2);
                 this.state.abLoop.start += (e.key === 'ArrowLeft' ? -step : step);
                 this.state.abLoop.start = Math.max(0, Math.min(this.state.abLoop.start, maxStart));
               } else {
-                let minEnd = (this.state.abLoop.start !== null) ? this.state.abLoop.start : 0;
+                let minEnd = Math.min(duration, ((this.state.abLoop.start !== null) ? this.state.abLoop.start : 0) + 0.2);
                 this.state.abLoop.end += (e.key === 'ArrowLeft' ? -step : step);
                 this.state.abLoop.end = Math.max(minEnd, Math.min(this.state.abLoop.end, duration));
               }
@@ -5453,18 +5549,18 @@ class WatchOnRepeat {
       if (this.state.isMultiSegment) {
         const segs = this.state.abLoop.multiSegments;
         if (draggingHandle.type === 'start') {
-          let maxStart = segs[idx].end || duration;
+          let maxStart = Math.max(0, (segs[idx].end || duration) - 0.2);
           segs[idx].start = Math.max(0, Math.min(val, maxStart));
         } else {
-          let minEnd = segs[idx].start || 0;
+          let minEnd = Math.min(duration, (segs[idx].start || 0) + 0.2);
           segs[idx].end = Math.max(minEnd, Math.min(val, duration));
         }
       } else {
         if (draggingHandle.type === 'start') {
-          let maxStart = (this.state.abLoop.end !== null && this.state.abLoop.end > 0) ? this.state.abLoop.end : duration;
+          let maxStart = Math.max(0, ((this.state.abLoop.end !== null && this.state.abLoop.end > 0) ? this.state.abLoop.end : duration) - 0.2);
           this.state.abLoop.start = Math.max(0, Math.min(val, maxStart));
         } else {
-          let minEnd = (this.state.abLoop.start !== null) ? this.state.abLoop.start : 0;
+          let minEnd = Math.min(duration, ((this.state.abLoop.start !== null) ? this.state.abLoop.start : 0) + 0.2);
           this.state.abLoop.end = Math.max(minEnd, Math.min(val, duration));
         }
       }
@@ -5531,13 +5627,7 @@ class WatchOnRepeat {
         if (e !== null) e = Math.min(e, maxEnd);
         
         if (s !== null && e !== null) {
-          if (type === 'start' && s > e) {
-            e = Math.min(s, duration);
-          } else if (type === 'end' && e < s) {
-            s = Math.max(e, 0);
-          } else if (s > e) {
-            s = e;
-          }
+      if (type === 'start' && s > e - 0.2) { e = Math.min(s + 0.2, duration); if (s > e - 0.2) s = Math.max(0, e - 0.2); } else if (type === 'end' && e < s + 0.2) { s = Math.max(e - 0.2, 0); if (e < s + 0.2) e = Math.min(duration, s + 0.2); } else if (s > e - 0.2) { s = Math.max(0, e - 0.2); }
         }
         
         this.state.abLoop.multiSegments[idx].start = s;
@@ -5551,13 +5641,7 @@ class WatchOnRepeat {
         s = Math.max(0, Math.min(s, duration));
         e = Math.max(0, Math.min(e, duration));
         
-        if (type === 'start' && s > e) {
-          e = Math.min(s, duration);
-        } else if (type === 'end' && e < s) {
-          s = Math.max(e, 0);
-        } else if (s > e) {
-          s = e;
-        }
+        if (type === 'start' && s > e - 0.2) { e = Math.min(s + 0.2, duration); if (s > e - 0.2) s = Math.max(0, e - 0.2); } else if (type === 'end' && e < s + 0.2) { s = Math.max(e - 0.2, 0); if (e < s + 0.2) e = Math.min(duration, s + 0.2); } else if (s > e - 0.2) { s = Math.max(0, e - 0.2); }
         
         this.state.abLoop.start = s;
         this.state.abLoop.end = e;
@@ -5566,10 +5650,10 @@ class WatchOnRepeat {
     };
 
     if (this.elements.abStart) {
-      this.applyTimeMask(this.elements.abStart, () => updateActiveFromInputs('start'));
+      if (!this.elements.abStart._cascadingTime) this.applyTimeMask(this.elements.abStart, () => updateActiveFromInputs('start'));
     }
     if (this.elements.abEnd) {
-      this.applyTimeMask(this.elements.abEnd, () => updateActiveFromInputs('end'));
+      if (!this.elements.abEnd._cascadingTime) this.applyTimeMask(this.elements.abEnd, () => updateActiveFromInputs('end'));
     }
     
     // Explicitly update the timeline UI on load so it's not blank
@@ -6070,10 +6154,10 @@ class WatchOnRepeat {
     }
     
     if (this.elements && this.elements.playbackSpeed) {
-      if (fromAutoTempo) {
+      if (true) {
         // Remove any old Auto options so they don't stack up
         Array.from(this.elements.playbackSpeed.options).forEach(opt => {
-          if (opt.text.includes('(Auto)')) this.elements.playbackSpeed.removeChild(opt);
+          if (opt.text.includes('(Auto)') && parseFloat(opt.value) !== rate) this.elements.playbackSpeed.removeChild(opt);
         });
       }
       
@@ -6308,7 +6392,7 @@ class WatchOnRepeat {
     }
 
     document.addEventListener('keydown', (e) => {
-      if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.isContentEditable) {
+      if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.tagName === 'SELECT' || e.target.isContentEditable || (e.target.classList && e.target.classList.contains('timeline-handle'))) {
         // Exception for recording a new shortcut
         if (this.state.isRecordingShortcut && e.target.id === 'shortcut-recorder') {
           e.preventDefault();
@@ -6368,16 +6452,16 @@ class WatchOnRepeat {
       // Premium shortcuts
       else if (isPremium && key === s.shiftLeft) {
         e.preventDefault();
-        this.shiftLoop(-1);
+        this.shiftLoop(-1, this.state.isMultiSegment ? (this.state.abLoop.currentSegmentIndex || 0) : null);
       } else if (isPremium && key === s.shiftRight) {
         e.preventDefault();
-        this.shiftLoop(1);
+        this.shiftLoop(1, this.state.isMultiSegment ? (this.state.abLoop.currentSegmentIndex || 0) : null);
       } else if (isPremium && key === s.halfScale) {
         e.preventDefault();
-        this.scaleLoop(0.5);
+        this.scaleLoop(0.5, this.state.isMultiSegment ? (this.state.abLoop.currentSegmentIndex || 0) : null);
       } else if (isPremium && key === s.doubleScale) {
         e.preventDefault();
-        this.scaleLoop(2);
+        this.scaleLoop(2, this.state.isMultiSegment ? (this.state.abLoop.currentSegmentIndex || 0) : null);
       }
     });
   }
@@ -6523,6 +6607,10 @@ class WatchOnRepeat {
         if (error) throw error;
         
         await supabaseClient.auth.signOut();
+        this.state.isSyncedFromSupabase = false;
+        this._playlistsHydrated = false;
+        if (typeof this.clearUnscopedAccountCaches === 'function') this.clearUnscopedAccountCaches();
+        localStorage.removeItem('wor_last_user_id');
         this.setButtonLoading(btnEl, false);
         this.showToast("Your account has been completely deleted", "check-circle");
         setTimeout(() => window.location.reload(), 2000);
@@ -6566,6 +6654,7 @@ class WatchOnRepeat {
   // ==========================================
   openShortcutsModal() {
     const modal = document.getElementById('shortcuts-modal');
+    if (modal && typeof this.refreshSettingsFromCloud === 'function') this.refreshSettingsFromCloud();
     if (!modal) return;
     
     // Close user menu
@@ -6658,6 +6747,7 @@ class WatchOnRepeat {
     const key = e.key.toLowerCase();
     
     // Ignore meta keys alone
+    if (key === 'escape') { this.cancelShortcutRecord(); return; }
     if (['control', 'shift', 'alt', 'meta'].includes(key)) return;
     
     const actionId = this.state.recordingActionId;
@@ -7497,7 +7587,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (abStartEl) {
       new CascadingTimeInput(abStartEl, false, (seconds) => {
         if (app.state && app.state.abLoop) {
-          const maxStart = app.state.abLoop.end !== null ? app.state.abLoop.end : (app.state.currentVideoDuration || 0);
+          const maxStart = Math.max(0, (app.state.abLoop.end !== null ? app.state.abLoop.end : (app.state.currentVideoDuration || 0)) - 0.2);
           app.state.abLoop.start = Math.max(0, Math.min(seconds, maxStart));
           app.state.abLoop.active = true;
           app.updateTimelineUI();
@@ -7510,7 +7600,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (abEndEl) {
       new CascadingTimeInput(abEndEl, false, (seconds) => {
         if (app.state && app.state.abLoop) {
-          let minEnd = app.state.abLoop.start !== null ? app.state.abLoop.start : 0;
+          let minEnd = Math.min(app.state.currentVideoDuration || Math.max(seconds, (app.state.abLoop.start || 0) + 0.2), (app.state.abLoop.start !== null ? app.state.abLoop.start : 0) + 0.2);
           app.state.abLoop.end = Math.max(minEnd, Math.min(seconds, app.state.currentVideoDuration || seconds));
           app.state.abLoop.active = true;
           app.updateTimelineUI();

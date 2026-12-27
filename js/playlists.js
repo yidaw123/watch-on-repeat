@@ -308,6 +308,7 @@ class PlaylistsMixin {
   }
 
   playPlaylist(id) {
+    this.state.sharedPlaylist = null;
     this.state.playlistMode = { active: true, id: id, currentIndex: 0 };
     const p = this.getDb('playlists').find(pl => pl.id === id);
     if (!p || !p.videos || p.videos.length === 0) {
@@ -446,6 +447,7 @@ class PlaylistsMixin {
 
       // Check if there are videos
       if (data.videos && data.videos.length > 0) {
+        this.state.sharedPlaylist = data;
         this.playNativePlaylist(data, 0);
       } else {
         this.state.sharedPlaylist = data;
@@ -722,6 +724,7 @@ class PlaylistsMixin {
 
   syncActiveNativePlaylistQueue(playlistId) {
     if (!playlistId || this.state.activeNativePlaylistId !== playlistId) return;
+    if (this.state.sharedPlaylist && this.state.sharedPlaylist.id === playlistId) return;
     const playlist = this.getDb('playlists').find(pl => pl.id === playlistId);
     if (!playlist) {
       this.state.activeNativePlaylistId = null;

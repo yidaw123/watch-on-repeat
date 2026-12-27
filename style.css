@@ -1448,7 +1448,7 @@ h1, h2, h3, h4, .brand-name {
   @media (max-width: 768px) {
     body, html {
       max-width: 100vw;
-      overflow-x: hidden;
+      overflow-x: clip;
     }
     
     .navbar {

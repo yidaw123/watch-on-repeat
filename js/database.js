@@ -117,16 +117,18 @@ class DatabaseMixin {
       'wor_favorites_dirty', 'wor_dirty_fav_adds', 'wor_dirty_fav_removes', 'wor_favorites_reconciled_v1',
       'wor_instances_dirty', 'wor_dirty_instance_ids', 'wor_deleted_instances', 'wor_instances_reconciled_v1',
       'wor_notes_dirty', 'wor_dirty_note_ids', 'wor_deleted_notes', 'wor_cleared_note_videos', 'wor_notes_reconciled_v1',
-      'wor_shortcuts_dirty', 'wor_analytics_dirty', 'wor_deleted_loop_segments', 'wor_analytics_reconciled_v1',
+      'wor_shortcuts_dirty', 'wor_analytics_dirty', 'wor_dirty_loop_segment_ids', 'wor_deleted_loop_segments', 'wor_analytics_reconciled_v1',
       'wor_dirty_saved_loops', 'wor_history_reconciled_v1'
     ];
     keysToRemove.forEach(k => localStorage.removeItem(k));
   }
 
-  _mergeAnalyticsData(localRaw, cloudRaw, deletedSegIdsSet) {
+  _mergeAnalyticsData(localRaw, cloudRaw, deletedSegIdsSet, options = {}) {
     const local = (localRaw && typeof localRaw === 'object' && !Array.isArray(localRaw)) ? localRaw : {};
     const cloud = (cloudRaw && typeof cloudRaw === 'object' && !Array.isArray(cloudRaw)) ? cloudRaw : {};
     const deletedSegs = deletedSegIdsSet instanceof Set ? deletedSegIdsSet : new Set();
+    const allowUnpushedLocal = options.allowUnpushedLocal !== false;
+    const dirtySegs = options.dirtySegIds instanceof Set ? options.dirtySegIds : null;
 
     const merged = {
       totalTime: Math.max(Number(local.totalTime) || 0, Number(cloud.totalTime) || 0),
@@ -190,7 +192,9 @@ class DatabaseMixin {
       if (cSeg && !lSeg) {
         merged.segments[k] = { ...cSeg };
       } else if (lSeg && !cSeg) {
-        merged.segments[k] = { ...lSeg };
+        if (allowUnpushedLocal || (dirtySegs && dirtySegs.has(k))) {
+          merged.segments[k] = { ...lSeg };
+        }
       } else if (lSeg && cSeg) {
         const lTs = Number(lSeg.editedAt || lSeg.savedAt || 0);
         const cTs = Number(cSeg.editedAt || cSeg.savedAt || 0);
@@ -391,11 +395,15 @@ class DatabaseMixin {
           const prevSegs = (prevAnalytics && prevAnalytics.segments && typeof prevAnalytics.segments === 'object') ? prevAnalytics.segments : {};
           const nextSegs = (data.segments && typeof data.segments === 'object') ? data.segments : {};
           const deletedSegs = new Set(this._safeParseJson(localStorage.getItem('wor_deleted_loop_segments'), []));
+          const dirtySegs = new Set(this._safeParseJson(localStorage.getItem('wor_dirty_loop_segment_ids'), []));
 
           Object.keys(nextSegs).forEach(segKey => {
             deletedSegs.delete(segKey);
             const pSeg = prevSegs[segKey];
             const nSeg = nextSegs[segKey];
+            if (!pSeg || JSON.stringify(pSeg) !== JSON.stringify(nSeg)) {
+              dirtySegs.add(segKey);
+            }
             if (!pSeg) {
               if (nSeg && (nSeg.name || nSeg.isCustom)) namedSegmentsChanged = true;
             } else if (
@@ -409,9 +417,11 @@ class DatabaseMixin {
           Object.keys(prevSegs).forEach(segKey => {
             if (!nextSegs[segKey]) {
               deletedSegs.add(segKey);
+              dirtySegs.delete(segKey);
               namedSegmentsChanged = true;
             }
           });
+          localStorage.setItem('wor_dirty_loop_segment_ids', JSON.stringify(Array.from(dirtySegs)));
           localStorage.setItem('wor_deleted_loop_segments', JSON.stringify(Array.from(deletedSegs)));
           localStorage.setItem('wor_analytics_dirty', 'true');
         } catch (trackErr) { /* ignore */ }
@@ -514,6 +524,7 @@ class DatabaseMixin {
         if (this.state.activeTab === 'playlists') this.renderPlaylistsTab();
         if (needsPlaylistPush || localStorage.getItem('wor_playlists_dirty') === 'true') {
           await this.pushToSupabase('playlists', this.getDb('playlists'));
+          needsPlaylistPush = false;
         }
       }
 
@@ -599,15 +610,20 @@ class DatabaseMixin {
         }
 
         const deletedLoopSegs = new Set(safeParse(localStorage.getItem('wor_deleted_loop_segments') || '[]', []));
+        const dirtyLoopSegs = new Set(safeParse(localStorage.getItem('wor_dirty_loop_segment_ids') || '[]', []));
         const analyticsDirty = localStorage.getItem('wor_analytics_dirty') === 'true';
         const analyticsNeedsReconcile = !this._isReconciled('wor_analytics_reconciled_v1');
         if (analyticsDirty || analyticsNeedsReconcile) {
           const localAnalytics = this.getDb('analytics');
           const cloudAnalytics = (settings && settings.analytics) ? settings.analytics : {};
-          const mergedAnalytics = this._mergeAnalyticsData(localAnalytics, cloudAnalytics, deletedLoopSegs);
+          const mergedAnalytics = this._mergeAnalyticsData(localAnalytics, cloudAnalytics, deletedLoopSegs, {
+            allowUnpushedLocal: analyticsNeedsReconcile,
+            dirtySegIds: dirtyLoopSegs
+          });
           localStorage.setItem('wor_analytics', JSON.stringify(mergedAnalytics));
           const localHasData = (Number(localAnalytics.totalTime) || 0) > (Number(cloudAnalytics.totalTime) || 0) ||
-            Object.keys((localAnalytics && localAnalytics.segments) || {}).length > 0 ||
+            (analyticsNeedsReconcile && Object.keys((localAnalytics && localAnalytics.segments) || {}).length > 0) ||
+            dirtyLoopSegs.size > 0 ||
             deletedLoopSegs.size > 0;
           if (localHasData) {
             localStorage.setItem('wor_analytics_dirty', 'true');
@@ -977,8 +993,9 @@ class DatabaseMixin {
       this._analyticsTimeout = null;
     }
     if (this.state && this.state.user && this.state.isSyncedFromSupabase && localStorage.getItem('wor_analytics_dirty') === 'true') {
-      this.pushToSupabase('analytics', this.getDb('analytics'));
+      return this.pushToSupabase('analytics', this.getDb('analytics'));
     }
+    return Promise.resolve();
   }
 
   async refreshFavoritesFromCloud(force = false) {
@@ -1079,6 +1096,13 @@ class DatabaseMixin {
       });
 
       localStorage.setItem('wor_instances', JSON.stringify(nextInstances));
+      if (this.state.currentInstanceId && !nextInstances[this.state.currentInstanceId]) {
+        const prevInst = existingInstances[this.state.currentInstanceId];
+        if (prevInst && (!prevInst.userId || prevInst.userId === uid)) {
+          this.state.currentInstanceId = null;
+          if (typeof this.updateSessionButtonsUI === 'function') this.updateSessionButtonsUI();
+        }
+      }
       if (notesUpdated) {
         localStorage.setItem('wor_notes', JSON.stringify(localNotes));
       }
@@ -1146,7 +1170,6 @@ class DatabaseMixin {
       }
       if (localStorage.getItem('wor_analytics_dirty') === 'true' && this.state.isSyncedFromSupabase) {
         await this.pushToSupabase('analytics', this.getDb('analytics'));
-        return;
       }
       const uid = this.state.user.id;
       const fetchAnalyticsEpoch = this._analyticsMutationEpoch || 0;
@@ -1159,7 +1182,12 @@ class DatabaseMixin {
       }
       if (localStorage.getItem('wor_analytics_dirty') !== 'true' && (this._analyticsMutationEpoch || 0) === fetchAnalyticsEpoch && settings.analytics) {
         const deletedSegs = new Set(this._safeParseJson(localStorage.getItem('wor_deleted_loop_segments') || '[]', []));
-        const merged = this._mergeAnalyticsData(this.getDb('analytics'), settings.analytics, deletedSegs);
+        const dirtySegs = new Set(this._safeParseJson(localStorage.getItem('wor_dirty_loop_segment_ids') || '[]', []));
+        const needsReconcile = !this._isReconciled('wor_analytics_reconciled_v1');
+        const merged = this._mergeAnalyticsData(this.getDb('analytics'), settings.analytics, deletedSegs, {
+          allowUnpushedLocal: needsReconcile,
+          dirtySegIds: dirtySegs
+        });
         localStorage.setItem('wor_analytics', JSON.stringify(merged));
         if (this.state.activeTab === 'saved-loops' && typeof this.renderSavedLoopsTab === 'function') this.renderSavedLoopsTab();
         if (this.state.activeTab === 'analytics' && typeof this.renderAnalyticsTab === 'function') this.renderAnalyticsTab();
@@ -1175,15 +1203,13 @@ class DatabaseMixin {
     if (localStorage.getItem('wor_favorites_dirty') === 'true' || this.state.activeTab === 'favorites' || this.state.currentVideo) {
       await this.refreshFavoritesFromCloud();
     }
-    if (localStorage.getItem('wor_instances_dirty') === 'true' || this.state.activeTab === 'saved-sessions' || this.state.activeTab === 'notes') {
+    if (localStorage.getItem('wor_instances_dirty') === 'true' || this.state.activeTab === 'saved-sessions' || this.state.activeTab === 'notes' || Boolean(this.state.currentInstanceId)) {
       await this.refreshInstancesFromCloud();
     }
     if (localStorage.getItem('wor_notes_dirty') === 'true' || this.state.activeTab === 'notes' || this.state.currentVideo) {
       await this.refreshNotesFromCloud();
     }
-    if (localStorage.getItem('wor_analytics_dirty') === 'true' || localStorage.getItem('wor_shortcuts_dirty') === 'true' || this.state.activeTab === 'saved-loops' || this.state.activeTab === 'analytics') {
-      await this.refreshSettingsFromCloud();
-    }
+    await this.refreshSettingsFromCloud();
     await this.flushDirtySavedLoops();
     if (this.state.activeTab === 'history' && typeof this.renderHistoryTab === 'function') {
       this.renderHistoryTab();
@@ -1654,12 +1680,22 @@ class DatabaseMixin {
           const uid = this.state.user.id;
           const pushEpoch = this._analyticsMutationEpoch || 0;
           const deletedSegs = new Set(this._safeParseJson(localStorage.getItem('wor_deleted_loop_segments') || '[]', []));
+          const dirtySegs = new Set(this._safeParseJson(localStorage.getItem('wor_dirty_loop_segment_ids') || '[]', []));
+          const needsReconcile = !this._isReconciled('wor_analytics_reconciled_v1');
           const latestLocal = this.getDb('analytics');
+          const pushedSegSnapshots = new Map();
+          dirtySegs.forEach(segKey => {
+            const segVal = latestLocal && latestLocal.segments ? latestLocal.segments[segKey] : undefined;
+            pushedSegSnapshots.set(segKey, segVal ? JSON.stringify(segVal) : null);
+          });
 
           const runAnalyticsSync = async () => {
             const { data: existingRow, error: selErr } = await supabaseClient.from('user_settings').select('analytics').eq('user_id', uid).maybeSingle();
             if (selErr) return selErr;
-            const mergedAnalytics = this._mergeAnalyticsData(latestLocal, (existingRow && existingRow.analytics) || {}, deletedSegs);
+            const mergedAnalytics = this._mergeAnalyticsData(latestLocal, (existingRow && existingRow.analytics) || {}, deletedSegs, {
+              allowUnpushedLocal: needsReconcile,
+              dirtySegIds: dirtySegs
+            });
             const { error: upErr } = await supabaseClient.from('user_settings').upsert({ user_id: uid, analytics: mergedAnalytics });
             if (upErr) return upErr;
             if ((this._analyticsMutationEpoch || 0) === pushEpoch) {
@@ -1680,6 +1716,19 @@ class DatabaseMixin {
 
           if (!syncErr) {
             this._markReconciled('wor_analytics_reconciled_v1');
+            try {
+              const currentAnalytics = this.getDb('analytics');
+              const remainingDirty = new Set(this._safeParseJson(localStorage.getItem('wor_dirty_loop_segment_ids') || '[]', []));
+              pushedSegSnapshots.forEach((snap, segKey) => {
+                const curVal = currentAnalytics && currentAnalytics.segments ? currentAnalytics.segments[segKey] : undefined;
+                const curSnap = curVal ? JSON.stringify(curVal) : null;
+                if (curSnap === snap || curSnap === null) {
+                  remainingDirty.delete(segKey);
+                }
+              });
+              if (remainingDirty.size === 0) localStorage.removeItem('wor_dirty_loop_segment_ids');
+              else localStorage.setItem('wor_dirty_loop_segment_ids', JSON.stringify(Array.from(remainingDirty)));
+            } catch (e) { /* ignore */ }
             if ((this._analyticsMutationEpoch || 0) === pushEpoch) {
               localStorage.removeItem('wor_analytics_dirty');
               localStorage.removeItem('wor_deleted_loop_segments');

@@ -214,6 +214,10 @@ class AudioRecorderMixin {
       cancelAnimationFrame(this.state.audio.animationId);
       this.state.audio.animationId = null;
     }
+    if (this.state.audio.audioContext && this.state.audio.audioContext.state !== 'closed') {
+      this.state.audio.audioContext.close().catch(() => {});
+      this.state.audio.audioContext = null;
+    }
     
     // Reset visualizer canvas
     const canvas = document.getElementById('recording-canvas');
@@ -298,6 +302,9 @@ class AudioRecorderMixin {
 
   setupVisualizer(stream) {
     const AudioContext = window.AudioContext || window.webkitAudioContext;
+    if (this.state.audio.audioContext && this.state.audio.audioContext.state !== 'closed') {
+      this.state.audio.audioContext.close().catch(() => {});
+    }
     this.state.audio.audioContext = new AudioContext();
     this.state.audio.analyser = this.state.audio.audioContext.createAnalyser();
     const source = this.state.audio.audioContext.createMediaStreamSource(stream);
@@ -313,6 +320,7 @@ class AudioRecorderMixin {
     const ctx = canvas.getContext('2d');
     canvas.width = canvas.offsetWidth;
     canvas.height = canvas.offsetHeight;
+    const primaryColor = getComputedStyle(document.documentElement).getPropertyValue('--color-primary').trim() || '#6366f1';
     
     const draw = () => {
       if (!this.state.audio.isRecording) return;
@@ -324,7 +332,7 @@ class AudioRecorderMixin {
       ctx.fillRect(0, 0, canvas.width, canvas.height);
       
       ctx.lineWidth = 2;
-      ctx.strokeStyle = 'var(--color-primary)';
+      ctx.strokeStyle = primaryColor;
       ctx.beginPath();
       
       const sliceWidth = canvas.width * 1.0 / bufferLength;
@@ -542,7 +550,7 @@ class AudioRecorderMixin {
           <a href="${window.location.pathname}?v=${encodeURIComponent(group.videoId)}&p=${encodeURIComponent(group.platform)}" style="display: flex; align-items: center; gap: 12px; padding: 12px; background: rgba(255,255,255,0.02); border-bottom: 1px solid #333; cursor: pointer; text-decoration: none; color: inherit;" onclick="if (!event.ctrlKey && !event.metaKey && !event.shiftKey && event.button === 0) { event.preventDefault(); app.loadVideo('${group.videoId}', '${group.platform}'); }">
             ${group.thumbnail ? `<img src="${group.thumbnail}" style="width: 80px; height: 45px; object-fit: cover; border-radius: 4px; background: #000;" alt="Thumbnail">` : `<div style="width: 80px; height: 45px; background: #222; border-radius: 4px; display: flex; align-items: center; justify-content: center;"><i data-lucide="video" style="color: #666;"></i></div>`}
             <div style="display: flex; flex-direction: column; flex: 1; overflow: hidden;">
-              <span style="font-weight: 500; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: white;" title="${group.videoTitle}">${group.videoTitle}</span>
+              <span style="font-weight: 500; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: white;" title="${this.escapeHtml(group.videoTitle || '')}">${this.escapeHtml(group.videoTitle || '')}</span>
               <span style="font-size: 11px; color: #888; text-transform: uppercase; display: flex; align-items: center; gap: 4px;">
                 <i data-lucide="${group.platform === 'youtube' ? 'youtube' : group.platform === 'twitch' ? 'twitch' : group.platform === 'vimeo' ? 'video' : 'play-circle'}" style="width: 12px; height: 12px;"></i>
                 ${group.platform}
@@ -562,7 +570,7 @@ class AudioRecorderMixin {
         html += `
           <div style="display: flex; justify-content: space-between; align-items: center; padding: 8px; background: rgba(0,0,0,0.2); border-radius: 4px; transition: background 0.2s;" onmouseover="this.style.background='rgba(255,255,255,0.05)'" onmouseout="this.style.background='rgba(0,0,0,0.2)'">
             <div style="display: flex; flex-direction: column; flex: 1;">
-              <span style="font-weight: 500; font-size: 13px; color: white;">${rec.name}</span>
+              <span style="font-weight: 500; font-size: 13px; color: white;">${this.escapeHtml(rec.name || '')}</span>
               <span style="font-size: 12px; color: #888; display: flex; align-items: center; gap: 4px; margin-top: 2px;">
                 <i data-lucide="clock" style="width: 12px; height: 12px;"></i>${mins}:${secs}
                 ${dateStr ? `<span style="margin-left: 6px; padding-left: 6px; border-left: 1px solid #444;">${dateStr}</span>` : ''}
@@ -575,7 +583,7 @@ class AudioRecorderMixin {
               <button type="button" class="btn-icon-delete" style="color: var(--text-muted);" onclick="app.renameRecordedAudio(${rec.id})" title="Rename">
                 <i data-lucide="edit-3"></i>
               </button>
-              <a href="${rec.blobUrl}" download="${rec.name}.webm" class="btn-icon-delete" style="color: var(--text-primary);" title="Download">
+              <a href="${rec.blobUrl}" download="${this.escapeHtml(rec.name || 'recording')}.webm" class="btn-icon-delete" style="color: var(--text-primary);" title="Download">
                 <i data-lucide="download"></i>
               </a>
               <button type="button" class="btn-icon-delete" onclick="app.deleteCurrentRecording('${rec.blobUrl}')" title="Delete">
@@ -618,16 +626,18 @@ class AudioRecorderMixin {
     this.state.audio.audioEl.play();
     
     document.getElementById('play-recording-btn')?.classList.remove('hidden');
-    document.getElementById('download-recording-btn')?.classList.remove('hidden');
+    const dlBtn = document.getElementById('download-recording-btn');
+    if (dlBtn) {
+      dlBtn.href = blobUrl;
+      dlBtn.download = `recording-${Date.now()}.webm`;
+      dlBtn.classList.remove('hidden');
+    }
     document.getElementById('delete-recording-btn')?.classList.remove('hidden');
     document.getElementById('recording-volume')?.classList.remove('hidden');
     
     const playBtn = document.getElementById('play-recording-btn');
     if (playBtn) playBtn.innerHTML = '<i data-lucide="pause"></i> Pause';
     if (window.lucide) window.lucide.createIcons();
-    
-    // Switch to the video tab (Audio Recorder Studio)
-    if (typeof this.switchTab === 'function') this.switchTab('main-view');
     
     // If a different video is currently loaded, load the corresponding one
     const currentVideoId = this.state.currentVideo ? this.state.currentVideo.id : null;

@@ -216,7 +216,7 @@ class NotesMixin {
     let targetNoteIndex = -1;
     
     for (const vId in db) {
-      if (vId === '__titles') continue;
+      if (vId === '__titles' || vId === '__thumbnails' || !Array.isArray(db[vId])) continue;
       const idx = db[vId].findIndex(n => n.id && n.id.toString() === id.toString());
       if (idx !== -1) {
         targetVid = vId;

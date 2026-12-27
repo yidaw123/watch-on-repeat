@@ -1,4 +1,4 @@
-const CACHE_NAME = 'watchonrepeat-v15';
+const CACHE_NAME = 'watchonrepeat-v16';
 const urlsToCache = [
   './',
   './index.html',
@@ -51,11 +51,13 @@ self.addEventListener('fetch', event => {
   event.respondWith(
     fetch(event.request)
       .then(response => {
-        // Clone and cache the fresh response
-        const responseClone = response.clone();
-        caches.open(CACHE_NAME).then(cache => {
-          cache.put(event.request, responseClone);
-        });
+        // Clone and cache only valid 200 OK responses
+        if (response && response.ok && response.status === 200) {
+          const responseClone = response.clone();
+          caches.open(CACHE_NAME).then(cache => {
+            cache.put(event.request, responseClone);
+          });
+        }
         return response;
       })
       .catch(() => caches.match(event.request))

@@ -243,7 +243,7 @@ class AuthMixin {
           email: email,
           tier: 'free'
         });
-        if (insertErr) throw insertErr;
+        if (insertErr && insertErr.code !== '23505') throw insertErr;
         
         this.showToast(`Account created successfully!`, 'shield-check');
         this.closeLoginModal();
@@ -296,9 +296,21 @@ class AuthMixin {
   }
 
   async handleLogout() {
-    if (typeof this.flushPendingAnalyticsSync === 'function') {
-      this.flushPendingAnalyticsSync();
-    }
+    try {
+      const flushes = [];
+      if (typeof this.flushPendingAnalyticsSync === 'function') flushes.push(Promise.resolve(this.flushPendingAnalyticsSync()));
+      if (this.state.user && this.state.isSyncedFromSupabase && typeof this.pushToSupabase === 'function') {
+        if (localStorage.getItem('wor_playlists_dirty') === 'true') flushes.push(this.pushToSupabase('playlists', this.getDb('playlists')));
+        if (localStorage.getItem('wor_favorites_dirty') === 'true') flushes.push(this.pushToSupabase('favorites', this.getDb('favorites')));
+        if (localStorage.getItem('wor_instances_dirty') === 'true') flushes.push(this.pushToSupabase('instances', this.getDb('instances')));
+        if (localStorage.getItem('wor_notes_dirty') === 'true') flushes.push(this.pushToSupabase('notes', this.getDb('notes')));
+        if (localStorage.getItem('wor_shortcuts_dirty') === 'true') flushes.push(this.pushToSupabase('shortcuts', this.getDb('shortcuts')));
+      }
+      if (typeof this.flushDirtySavedLoops === 'function') flushes.push(Promise.resolve(this.flushDirtySavedLoops()));
+      if (flushes.length > 0) {
+        await Promise.race([Promise.allSettled(flushes), new Promise(r => setTimeout(r, 2500))]);
+      }
+    } catch (e) { /* ignore logout flush errors */ }
     if (supabaseClient) await supabaseClient.auth.signOut();
     this.state.user = null;
     this.state.isSyncedFromSupabase = false;
@@ -317,7 +329,7 @@ class AuthMixin {
       this.updateStatsUI();
     }
     
-    this.switchTab('discover');
+    this.switchTab('up-next');
   }
 
   updateUserUI() {
