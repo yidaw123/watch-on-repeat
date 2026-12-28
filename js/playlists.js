@@ -762,6 +762,13 @@ class PlaylistsMixin {
 
   playNativePlaylist(playlist, startIndex = 0) {
     if (!playlist || !playlist.videos) return;
+    if (app.state.playlistMode && app.state.playlistMode.active) {
+      if (playlist.id && app.state.playlistMode.id === playlist.id) {
+        app.state.playlistMode.currentIndex = startIndex;
+      } else {
+        app.state.playlistMode.active = false;
+      }
+    }
     app.state.activeNativePlaylistId = playlist.id || null;
     if (playlist.id && !app.state.sharedPlaylist) {
       try { sessionStorage.setItem('wor_active_playlist_id', playlist.id); } catch (e) { /* ignore */ }

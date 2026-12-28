@@ -346,6 +346,7 @@ class NotesMixin {
 
   renderNotes() {
     if (!this.state.currentVideo) {
+      if (this.elements && this.elements.notesList) this.elements.notesList.innerHTML = '';
       this.renderActiveNotesSummary(this.getDb('notes'), null);
       return;
     }

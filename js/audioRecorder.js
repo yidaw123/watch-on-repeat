@@ -1,4 +1,54 @@
 class AudioRecorderMixin {
+  _getAudioOwnerId() {
+    return (this.state && this.state.user && this.state.user.id) ? this.state.user.id : 'guest';
+  }
+
+  _getMaxRecordingLabel() {
+    const tier = typeof this.getUserTier === 'function' ? this.getUserTier() : 'free';
+    return tier === 'pro' ? '10:00' : (tier === 'premium' ? '05:00' : '00:30');
+  }
+
+  async refreshAudioRecordingsForUser() {
+    if (!this.state.audio) {
+      await this.initAudioRecorder();
+      return;
+    }
+    const ownerId = this._getAudioOwnerId();
+    if (this._loadedAudioOwnerId && this._loadedAudioOwnerId !== ownerId) {
+      if (this.state.audio.isRecording) this.stopRecording();
+      if (this.state.audio.audioEl) {
+        this.state.audio.audioEl.pause();
+        this.state.audio.audioEl.removeAttribute('src');
+        this.state.audio.audioEl.load();
+        this.state.audio.audioEl = null;
+      }
+      if (Array.isArray(this.state.audio.recordings)) {
+        this.state.audio.recordings.forEach(r => {
+          if (r && r.blobUrl && r.blobUrl.startsWith('blob:')) URL.revokeObjectURL(r.blobUrl);
+        });
+      }
+      this.state.audio.blobUrl = null;
+      document.getElementById('play-recording-btn')?.classList.add('hidden');
+      document.getElementById('download-recording-btn')?.classList.add('hidden');
+      document.getElementById('delete-recording-btn')?.classList.add('hidden');
+      document.getElementById('recording-volume')?.classList.add('hidden');
+    }
+    const display = document.getElementById('recording-time-display');
+    if (display && !this.state.audio.isRecording && !this.state.audio.blobUrl) {
+      display.textContent = `00:00 / ${this._getMaxRecordingLabel()}`;
+    }
+    this._loadedAudioOwnerId = ownerId;
+    if (window.AudioDB && typeof window.AudioDB.getRecordingsForUser === 'function') {
+      try {
+        this.state.audio.recordings = await window.AudioDB.getRecordingsForUser(ownerId);
+      } catch (err) {
+        console.error("Failed to refresh user recordings:", err);
+        this.state.audio.recordings = [];
+      }
+    }
+    this.renderRecordedAudioTab();
+  }
+
   async initAudioRecorder() {
     if (!this.state.audio) {
       this.state.audio = {
@@ -20,8 +70,16 @@ class AudioRecorderMixin {
       
       try {
         if (window.AudioDB) {
-          const recs = await window.AudioDB.getAllRecordings();
+          const ownerId = this._getAudioOwnerId();
+          this._loadedAudioOwnerId = ownerId;
+          const recs = typeof window.AudioDB.getRecordingsForUser === 'function'
+            ? await window.AudioDB.getRecordingsForUser(ownerId)
+            : await window.AudioDB.getAllRecordings();
           this.state.audio.recordings = recs;
+          const display = document.getElementById('recording-time-display');
+          if (display && !this.state.audio.isRecording && !this.state.audio.blobUrl) {
+            display.textContent = `00:00 / ${this._getMaxRecordingLabel()}`;
+          }
           this.renderRecordedAudioTab();
         }
       } catch (err) {
@@ -128,10 +186,11 @@ class AudioRecorderMixin {
       const videoTitle = (this.state.currentVideo && this.state.currentVideo.title) ? this.state.currentVideo.title : "Unknown Video";
       const thumbnail = this.getThumbnailUrl(platform, videoId);
       
+      const ownerId = this._getAudioOwnerId();
       let dbId = Date.now().toString(); // fallback
       if (window.AudioDB) {
         try {
-          dbId = await window.AudioDB.saveRecording(videoId, platform, blob, this.state.audio.duration, name, videoTitle, thumbnail);
+          dbId = await window.AudioDB.saveRecording(videoId, platform, blob, this.state.audio.duration, name, videoTitle, thumbnail, ownerId);
         } catch (err) {
           console.error("Failed to save to AudioDB:", err);
         }
@@ -139,6 +198,7 @@ class AudioRecorderMixin {
       
       const newRec = {
         id: dbId,
+        userId: ownerId,
         videoId,
         platform,
         name,
@@ -246,7 +306,7 @@ class AudioRecorderMixin {
         if (display) display.textContent = '00:00 / 05:00';
       } else {
         recordBtn.innerHTML = '<i data-lucide="mic"></i> Record (30s Free)';
-        if (display) display.textContent = '00:00 / 00:30';
+        if (display) display.textContent = `00:00 / ${this._getMaxRecordingLabel()}`;
       }
       recordBtn.classList.remove('btn-secondary');
       recordBtn.classList.add('btn-error');
@@ -396,7 +456,7 @@ class AudioRecorderMixin {
       document.getElementById('recording-volume')?.classList.add('hidden');
       
       const display = document.getElementById('recording-time-display');
-      if (display) display.textContent = '00:00 / 00:30';
+      if (display) display.textContent = `00:00 / ${this._getMaxRecordingLabel()}`;
     }
     
     if (targetUrl && targetUrl.startsWith('blob:')) {

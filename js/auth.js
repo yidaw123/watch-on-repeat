@@ -306,6 +306,7 @@ class AuthMixin {
         if (localStorage.getItem('wor_notes_dirty') === 'true') flushes.push(this.pushToSupabase('notes', this.getDb('notes')));
         if (localStorage.getItem('wor_shortcuts_dirty') === 'true') flushes.push(this.pushToSupabase('shortcuts', this.getDb('shortcuts')));
       }
+      if (typeof this.flushPendingHistoryOps === 'function') flushes.push(Promise.resolve(this.flushPendingHistoryOps()));
       if (typeof this.flushDirtySavedLoops === 'function') flushes.push(Promise.resolve(this.flushDirtySavedLoops()));
       if (flushes.length > 0) {
         await Promise.race([Promise.allSettled(flushes), new Promise(r => setTimeout(r, 2500))]);
@@ -329,6 +330,9 @@ class AuthMixin {
       this.updateStatsUI();
     }
     
+    if (typeof this.refreshAudioRecordingsForUser === 'function') {
+      await this.refreshAudioRecordingsForUser();
+    }
     this.switchTab('up-next');
   }
 

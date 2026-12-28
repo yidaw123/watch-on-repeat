@@ -118,7 +118,7 @@ class DatabaseMixin {
       'wor_instances_dirty', 'wor_dirty_instance_ids', 'wor_deleted_instances', 'wor_instances_reconciled_v1',
       'wor_notes_dirty', 'wor_dirty_note_ids', 'wor_deleted_notes', 'wor_cleared_note_videos', 'wor_notes_reconciled_v1',
       'wor_shortcuts_dirty', 'wor_analytics_dirty', 'wor_dirty_loop_segment_ids', 'wor_deleted_loop_segments', 'wor_analytics_reconciled_v1',
-      'wor_dirty_saved_loops', 'wor_history_reconciled_v1'
+      'wor_dirty_saved_loops', 'wor_pending_history_ops', 'wor_history_reconciled_v1'
     ];
     keysToRemove.forEach(k => localStorage.removeItem(k));
   }
@@ -730,9 +730,10 @@ class DatabaseMixin {
         }
       }
 
+      await this.flushPendingHistoryOps();
       const { data: fullHistory, error: historyErr } = await supabaseClient.from('user_history').select('*').eq('user_id', uid);
       if (!historyErr && fullHistory) {
-        const localHistory = fullHistory.map(h => ({
+        const localHistory = fullHistory.filter(h => Boolean(h.last_played)).map(h => ({
           videoId: h.video_id, platform: h.platform, title: h.title,
           userId: h.user_id, loopsCount: h.loops_count, lastPlayed: h.last_played,
           timestamp: h.last_played ? new Date(h.last_played).getTime() : 0
@@ -804,7 +805,7 @@ class DatabaseMixin {
           if (h.last_timestamp > 0 && h.duration > 0) {
             const existing = progressDb[h.video_id];
             const cloudTime = new Date(h.last_played || 0).getTime();
-            if (!existing || cloudTime > (existing.ts || 0)) {
+            if (!existing || cloudTime > (existing.ts || 0) || (cloudTime === (existing.ts || 0) && h.last_timestamp !== existing.t)) {
               progressDb[h.video_id] = { t: h.last_timestamp, d: h.duration, ts: cloudTime };
               progressUpdated = true;
             }
@@ -930,13 +931,75 @@ class DatabaseMixin {
       if (localStorage.getItem('wor_analytics_dirty') === 'true') {
         await this.pushToSupabase('analytics', this.getDb('analytics'));
       }
-      await this.flushDirtySavedLoops();
+      await this.flushPendingHistoryOps();
+    await this.flushDirtySavedLoops();
     } catch (err) {
       console.error("Error syncing from Supabase:", err);
       this.state.isSyncedFromSupabase = true;
       if (localStorage.getItem('wor_playlists_dirty') === 'true') {
         await this.pushToSupabase('playlists', this.getDb('playlists'));
       }
+    }
+  }
+
+  queuePendingHistoryOp(type, payload = {}) {
+    if (!this.state || !this.state.user) return;
+    const uid = this.state.user.id;
+    const raw = this._safeParseJson(localStorage.getItem('wor_pending_history_ops') || '{}', {});
+    const state = (raw && raw.userId === uid) ? raw : { userId: uid, clearAllAt: 0, deletes: {}, upserts: {} };
+    if (type === 'clear') {
+      state.clearAllAt = Date.now();
+      state.deletes = {};
+      state.upserts = {};
+    } else if (type === 'delete' && payload.videoId) {
+      const key = `${payload.platform || '*'}::${payload.videoId}`;
+      state.deletes[key] = { videoId: payload.videoId, platform: payload.platform || null, ts: Date.now() };
+      Object.keys(state.upserts).forEach(uk => {
+        if ((!payload.platform && uk.endsWith(`::${payload.videoId}`)) || uk === key) delete state.upserts[uk];
+      });
+    } else if (type === 'upsert' && payload.videoId && payload.platform && payload.platform !== 'local') {
+      const key = `${payload.platform}::${payload.videoId}`;
+      delete state.deletes[key];
+      delete state.deletes[`*::${payload.videoId}`];
+      state.upserts[key] = {
+        videoId: payload.videoId,
+        platform: payload.platform,
+        title: payload.title || '',
+        lastPlayed: payload.lastPlayed || new Date().toISOString()
+      };
+    }
+    localStorage.setItem('wor_pending_history_ops', JSON.stringify(state));
+  }
+
+  async flushPendingHistoryOps() {
+    if (!this.state || !this.state.user || !window.supabaseClient) return;
+    const uid = this.state.user.id;
+    const raw = this._safeParseJson(localStorage.getItem('wor_pending_history_ops') || 'null', null);
+    if (!raw || raw.userId !== uid) return;
+    let hadError = false;
+    if (raw.clearAllAt) {
+      const { error } = await supabaseClient.from('user_history').update({ last_played: null, loops_count: 0 }).eq('user_id', uid);
+      if (!error) raw.clearAllAt = 0;
+      else hadError = true;
+    }
+    for (const [k, del] of Object.entries(raw.deletes || {})) {
+      let q = supabaseClient.from('user_history').update({ last_played: null, loops_count: 0 }).eq('user_id', uid).eq('video_id', del.videoId);
+      if (del.platform) q = q.eq('platform', del.platform);
+      const { error } = await q;
+      if (!error) delete raw.deletes[k];
+      else hadError = true;
+    }
+    for (const [k, up] of Object.entries(raw.upserts || {})) {
+      const row = { user_id: uid, video_id: up.videoId, platform: up.platform, last_played: up.lastPlayed };
+      if (up.title && up.title !== 'Loading title...') row.title = up.title;
+      const { error } = await supabaseClient.from('user_history').upsert(row, { onConflict: 'user_id, video_id, platform' });
+      if (!error) delete raw.upserts[k];
+      else hadError = true;
+    }
+    if (!hadError && !raw.clearAllAt && Object.keys(raw.deletes || {}).length === 0 && Object.keys(raw.upserts || {}).length === 0) {
+      localStorage.removeItem('wor_pending_history_ops');
+    } else {
+      localStorage.setItem('wor_pending_history_ops', JSON.stringify(raw));
     }
   }
 
@@ -967,13 +1030,14 @@ class DatabaseMixin {
         ((historyDb.find(h => h && h.videoId === vid && h.platform === platform && h.userId === this.state.user.id) || {}).title) ||
         (this.state.currentVideo && this.state.currentVideo.id === vid ? this.state.currentVideo.title : '') ||
         '';
+      const hasActiveHistory = historyDb.some(h => h && h.videoId === vid && h.platform === platform && h.userId === this.state.user.id && h.lastPlayed);
       const payload = {
         user_id: this.state.user.id,
         video_id: vid,
         platform: platform,
-        saved_loop_data: loopObj,
-        last_played: new Date().toISOString()
+        saved_loop_data: loopObj
       };
+      if (hasActiveHistory) payload.last_played = new Date().toISOString();
       if (title && title !== 'Loading title...') payload.title = title;
       const { error } = await supabaseClient.from('user_history').upsert(payload, { onConflict: 'user_id, video_id, platform' });
       if (!error) {
@@ -1210,6 +1274,7 @@ class DatabaseMixin {
       await this.refreshNotesFromCloud();
     }
     await this.refreshSettingsFromCloud();
+    await this.flushPendingHistoryOps();
     await this.flushDirtySavedLoops();
     if (this.state.activeTab === 'history' && typeof this.renderHistoryTab === 'function') {
       this.renderHistoryTab();

@@ -316,7 +316,57 @@ class WatchOnRepeat {
     return sid;
   }
 
+  flushPendingGlobalLoops() {
+    if (this._globalLoopsTimeout) {
+      clearTimeout(this._globalLoopsTimeout);
+      this._globalLoopsTimeout = null;
+    }
+    if (!window.supabaseClient || !this._pendingGlobalLoopsMap || this._pendingGlobalLoopsMap.size === 0) return;
+    const entries = Array.from(this._pendingGlobalLoopsMap.values());
+    this._pendingGlobalLoopsMap.clear();
+    const calls = [];
+    for (const entry of entries) {
+      const n = Math.min(50, Math.max(0, Number(entry.count) || 0));
+      for (let i = 0; i < n; i++) {
+        calls.push(
+          Promise.resolve(supabaseClient.rpc('increment_global_loops', {
+            p_video_id: entry.videoId,
+            p_platform: entry.platform,
+            p_video_title: entry.title || ''
+          })).catch(() => ({ error: true }))
+        );
+      }
+    }
+    if (calls.length > 0) {
+      Promise.allSettled(calls).then(() => {
+        if (typeof this.fetchPlatformTotalLoops === 'function') this.fetchPlatformTotalLoops();
+      });
+    }
+  }
+
+  async flushPlaybackProgress(explicitTime = null) {
+    if (!this.state.currentVideo || !this.state.currentVideo.id) return;
+    const dur = this.state.currentVideoDuration || 0;
+    if (dur <= 0) return;
+    try {
+      const t = explicitTime !== null ? Number(explicitTime) : await this.getCurrentTime().catch(() => 0);
+      if (t > 0 && isFinite(t)) {
+        const progressDb = this.getDb('playback_progress');
+        progressDb[this.state.currentVideo.id] = { t, d: dur, ts: Date.now() };
+        this.saveDb('playback_progress', progressDb);
+        if (this.state.user && window.supabaseClient && this.state.currentPlatform && this.state.currentPlatform !== 'local') {
+          Promise.resolve(supabaseClient.from('user_history')
+            .update({ last_timestamp: Math.floor(t), duration: Math.floor(dur) })
+            .eq('user_id', this.state.user.id)
+            .eq('video_id', this.state.currentVideo.id)
+            .eq('platform', this.state.currentPlatform)).catch(() => {});
+        }
+      }
+    } catch (e) { /* ignore */ }
+  }
+
   flushAnalytics() {
+    if (typeof this.flushPendingGlobalLoops === 'function') this.flushPendingGlobalLoops();
     if (!window.supabaseClient) return;
     const session = this.state.analyticsSession;
     if (session.loops === 0 || !session.videoId || session.platform === 'local') return;
@@ -429,6 +479,9 @@ class WatchOnRepeat {
     if (typeof this.syncFromSupabase === 'function') {
       await this.syncFromSupabase();
     }
+    if (typeof this.refreshAudioRecordingsForUser === 'function') {
+      await this.refreshAudioRecordingsForUser();
+    }
     this.updateStatsUI();
 
     this.updateUserUI();
@@ -438,6 +491,7 @@ class WatchOnRepeat {
       this.addToHistory(this.state.currentVideo.id, this.state.currentVideo.platform, this.state.currentVideo.title);
       this.updateFavoriteButtonUI();
       this.updatePlaylistButtonUI();
+    if (typeof this.renderNotes === 'function') this.renderNotes();
       this.updateStatsUI();
     }
     } catch (err) {
@@ -473,6 +527,7 @@ class WatchOnRepeat {
           }
         };
         const flushOnHide = () => {
+          if (typeof this.flushPendingGlobalLoops === 'function') this.flushPendingGlobalLoops();
           if (typeof this.flushPendingAnalyticsSync === 'function') {
             this.flushPendingAnalyticsSync();
           }
@@ -502,6 +557,7 @@ class WatchOnRepeat {
               }
             }
           } else if (event === 'SIGNED_OUT') {
+            if (typeof this.refreshAudioRecordingsForUser === 'function') this.refreshAudioRecordingsForUser();
             this._playlistsHydrated = false;
             if (typeof this.clearUnscopedAccountCaches === 'function') {
               this.clearUnscopedAccountCaches();
@@ -727,7 +783,7 @@ class WatchOnRepeat {
       origin = 'http://localhost:8000'; // Default local development fallback
     }
     // Bookmark code that takes current page's URL and opens the WatchOnRepeat app with ?url=
-    const jsCode = `javascript:(function(){var url=window.location.href;if(url.indexOf('youtube.com')!==-1||url.indexOf('youtu.be')!==-1||url.indexOf('vimeo.com')!==-1||url.indexOf('dailymotion.com')!==-1){window.open('${origin}/?url='+encodeURIComponent(url),'_blank');}else{alert('Please click this bookmark shortcut while watching a YouTube, Vimeo, or Dailymotion video!');}})();`;
+    const jsCode = `javascript:(function(){var url=window.location.href;if(/youtube\\.com|youtu\\.be|vimeo\\.com|dailymotion\\.com|twitch\\.tv|soundcloud\\.com|mixcloud\\.com|loom\\.com|wistia\\.com|facebook\\.com|fb\\.watch/i.test(url)){window.open('${origin}/?url='+encodeURIComponent(url),'_blank');}else{alert('Please click this bookmark shortcut while watching a supported video (YouTube, Vimeo, Dailymotion, Twitch, SoundCloud, Mixcloud, Loom, Wistia, or Facebook)!');}})();`;
     this.elements.bookmarkletBtn.setAttribute('href', jsCode);
   }
 
@@ -1022,6 +1078,7 @@ class WatchOnRepeat {
     // Reset loop settings to blank
     this.startBlankSession(true);
     this.updatePlaylistButtonUI();
+    if (typeof this.renderNotes === 'function') this.renderNotes();
     
     // Reset title and stats for empty state
     if (this.elements.platformBadge) this.elements.platformBadge.innerHTML = '';
@@ -1633,13 +1690,24 @@ class WatchOnRepeat {
     };
 
     videoEl.addEventListener('play', () => {
-      if (this.elements.playbackState) this.elements.playbackState.textContent = 'Playing';
-      this.startTimer();
+      this.state.isPlaying = true;
+      if (this.elements.loopStateText) {
+        this.elements.loopStateText.textContent = 'Looping';
+        this.elements.loopStateText.className = 'stat-value text-green';
+      }
+      this.updatePlayPauseUI();
     });
 
     videoEl.addEventListener('pause', () => {
-      if (this.elements.playbackState) this.elements.playbackState.textContent = 'Paused';
-      this.stopTimer();
+      this.state.isPlaying = false;
+      if (this.elements.loopStateText) {
+        this.elements.loopStateText.textContent = 'Paused';
+        this.elements.loopStateText.className = 'stat-value text-muted';
+      }
+      this.updatePlayPauseUI();
+    });
+    videoEl.addEventListener('seeked', () => {
+      if (this.state.abLoop) this.state.abLoop.isLoopSeeking = false;
     });
 
     videoEl.addEventListener('ended', () => {
@@ -1665,6 +1733,7 @@ class WatchOnRepeat {
     document.title = file.name + " | WatchOnRepeat";
     this.updatePlatformBadge('local');
     this.toggleLocalVideoRestrictions(true);
+    this.startTimer();
     
     this.renderNotes();
     if (this.state.currentVideo) {
@@ -1754,6 +1823,8 @@ class WatchOnRepeat {
     try {
       this.state.activeNativePlaylistId = null;
       try { sessionStorage.removeItem('wor_active_playlist_id'); } catch (e) { /* ignore */ }
+      if (this.state.playlistMode) this.state.playlistMode.active = false;
+      this.state.sharedPlaylist = null;
       this.showToast("Fetching playlist...", "loader");
       let allItems = [];
       let nextPageToken = '';
@@ -1966,6 +2037,7 @@ class WatchOnRepeat {
         this.generateShuffledOrder(this.state.playlistQueue.length, index);
       }
       this.state.currentPlaylistIndex = index;
+      if (this.state.playlistMode && this.state.playlistMode.active) this.state.playlistMode.currentIndex = index;
       const v = this.state.playlistQueue[index];
       
       // Auto-update page to where the newly clicked video is
@@ -1998,6 +2070,16 @@ class WatchOnRepeat {
 
     if (typeof this.updatePlaylistSkipButtons === 'function') this.updatePlaylistSkipButtons();
     this.flushAnalytics();
+    if (this.state.currentVideo && this.state.currentVideo.id && this.state.currentVideo.platform && this.state.currentVideo.platform !== 'local' && this.state.currentVideoDuration > 0 && this.state.user && window.supabaseClient) {
+      const prevProg = this.getDb('playback_progress')[this.state.currentVideo.id];
+      if (prevProg && prevProg.t > 0) {
+        Promise.resolve(supabaseClient.from('user_history')
+          .update({ last_timestamp: Math.floor(prevProg.t), duration: Math.floor(this.state.currentVideoDuration) })
+          .eq('user_id', this.state.user.id)
+          .eq('video_id', this.state.currentVideo.id)
+          .eq('platform', this.state.currentVideo.platform)).catch(() => {});
+      }
+    }
     this.toggleLocalVideoRestrictions(false);
     
     // Clean up any stray Dailymotion message listeners when switching platforms
@@ -2055,6 +2137,8 @@ class WatchOnRepeat {
     this.state.loopSeconds = 0;
     this.state.currentVideoDuration = 0;
     this.state.historyLoaded = false;
+    this._pendingEarlyHistoryLoops = 0;
+    this._historyClearedForCurrentVideo = false;
     
     // Reset gradual tempo and playback speed so it doesn't bleed over from previous videos
     this.state.isAutoTempoEnabled = false;
@@ -2121,7 +2205,21 @@ class WatchOnRepeat {
                 this.flushDirtySavedLoops();
               }
               if (data) {
-                this.state.currentLifetimeLoops = data.loops_count || 0;
+                const earlyLoops = this._pendingEarlyHistoryLoops || 0;
+                this._pendingEarlyHistoryLoops = 0;
+                this.state.currentLifetimeLoops = (data.loops_count || 0) + earlyLoops;
+                if (earlyLoops > 0) {
+                  const savedLoopsEarly = safeJSONParse(localStorage.getItem('wor_saved_loops') || '{}', {});
+                  for (let el = 0; el < Math.min(50, earlyLoops); el++) {
+                    supabaseClient.rpc('increment_user_history_loops', {
+                      p_user_id: this.state.user.id,
+                      p_video_id: id,
+                      p_platform: platform,
+                      p_title: (this.state.currentVideo && this.state.currentVideo.title) || '',
+                      p_saved_loop_data: savedLoopsEarly[id] || null
+                    }).then(() => {});
+                  }
+                }
                 const historyDb = this.getDb('history');
                 const idx = historyDb.findIndex(h => h.videoId === id && h.platform === platform && h.userId === this.state.user.id);
                 if (idx !== -1) {
@@ -2336,6 +2434,7 @@ class WatchOnRepeat {
     this.updateStatsUI();
     this.updateFavoriteButtonUI();
     this.updatePlaylistButtonUI();
+    if (typeof this.renderNotes === 'function') this.renderNotes();
     
     // Load Player based on Platform
     if (platform === 'youtube') {
@@ -2545,9 +2644,8 @@ class WatchOnRepeat {
         video_id: id,
         platform: this.state.currentVideo.platform || this.state.currentPlatform,
         ...(_cleanLoopTitle ? { title: _cleanLoopTitle } : {}),
-        ...(this.state.historyLoaded ? { loops_count: this.state.currentLifetimeLoops || 0 } : {}),
         saved_loop_data: savedLoops[id],
-        last_played: new Date().toISOString()
+        ...(this._historyClearedForCurrentVideo ? { loops_count: 0, last_played: null } : { ...(this.state.historyLoaded ? { loops_count: this.state.currentLifetimeLoops || 0 } : {}), last_played: new Date().toISOString() }),
       }, { onConflict: 'user_id, video_id, platform' }).then(({ error }) => {
         if (error) {
           if (DEBUG_MODE) console.error("Loop Data Sync Error:", error);
@@ -3168,6 +3266,8 @@ class WatchOnRepeat {
         }
       }
     } else if (event.data === YT.PlayerState.PAUSED) {
+      this.state.isPlaying = false;
+      this.flushPlaybackProgress();
       this.elements.loopStateText.textContent = "Paused";
       this.elements.loopStateText.className = "stat-value text-muted";
     }
@@ -3185,9 +3285,15 @@ class WatchOnRepeat {
     const setupPlayer = () => {
       const player = new Vimeo.Player(iframe);
       this.state.players.vimeo = player;
+      if (typeof player.ready === 'function') player.ready().then(() => this.onVideoReady()).catch(() => {});
 
       player.on('ended', () => {
-        if (this.incrementLoops()) return;
+        if (typeof this.advanceLoopSegment === 'function') {
+          if (this.advanceLoopSegment()) return;
+        } else {
+          if (this.incrementLoops()) return;
+          this.seekToTime(this.state.abLoop.start || 0);
+        }
         player.play();
       });
 
@@ -3202,6 +3308,7 @@ class WatchOnRepeat {
 
       player.on('pause', () => {
         this.state.isPlaying = false;
+        this.flushPlaybackProgress();
       });
 
       player.on('seeked', () => {
@@ -3360,6 +3467,24 @@ class WatchOnRepeat {
 
         // Some events may not fire consistently, so we poll the state natively
         dmInterval = setInterval(() => {
+           if (!this._dmEndBound) {
+             this._dmEndBound = true;
+             try {
+               player.on('end', () => {
+                 const nowDm = Date.now();
+                 if (this._lastDmEndAt && nowDm - this._lastDmEndAt < 500) return;
+                 this._lastDmEndAt = nowDm;
+                 if (typeof this.advanceLoopSegment === 'function') {
+                   if (this.advanceLoopSegment()) return;
+                 } else {
+                   if (this.incrementLoops()) return;
+                   player.seek(this.state.abLoop.start || 0);
+                 }
+                 player.play();
+               });
+             } catch (e) { /* ignore */ }
+             try { this.onVideoReady(); } catch (e) { /* ignore */ }
+           }
            if (this.state.isPlaying) {
               player.getState().then(state => {
                  if (state && typeof state.videoTime === 'number') {
@@ -3629,21 +3754,29 @@ class WatchOnRepeat {
 
     // Fire and forget direct upserts to Supabase to completely bypass RPCs
     if (window.supabaseClient && video.platform !== 'local') {
-      if (this._globalLoopsTimeout) clearTimeout(this._globalLoopsTimeout);
-      this._globalLoopsTimeout = setTimeout(() => {
-        supabaseClient.rpc('increment_global_loops', {
-          p_video_id: video.id,
-          p_platform: video.platform,
-          p_video_title: video.title || ''
-        }).then(({ error }) => {
-          if (!error) this.fetchPlatformTotalLoops();
-        });
-      }, 5000);
+      const glKey = `${video.platform}::${video.id}`;
+      if (!this._pendingGlobalLoopsMap) this._pendingGlobalLoopsMap = new Map();
+      const prevEntry = this._pendingGlobalLoopsMap.get(glKey);
+      if (prevEntry) {
+        prevEntry.count += 1;
+        if (video.title && video.title !== 'Loading title...') prevEntry.title = video.title;
+      } else {
+        this._pendingGlobalLoopsMap.set(glKey, { videoId: video.id, platform: video.platform, title: video.title || '', count: 1 });
+      }
+      if (!this._globalLoopsTimeout) {
+        this._globalLoopsTimeout = setTimeout(() => {
+          this.flushPendingGlobalLoops();
+        }, 3000);
+      }
 
       // CRITICAL FIX: Only upsert if we have successfully loaded the user's history!
       // Otherwise, we would overwrite their lifetime loops with '1' if they loop
       // before the history fetch completes.
+      if (this.state.user && !this.state.historyLoaded) {
+        this._pendingEarlyHistoryLoops = (this._pendingEarlyHistoryLoops || 0) + 1;
+      }
       if (this.state.user && this.state.historyLoaded) {
+        this._historyClearedForCurrentVideo = false;
         const savedLoops = safeJSONParse(localStorage.getItem('wor_saved_loops') || '{}', {});
         supabaseClient.rpc('increment_user_history_loops', {
           p_user_id: this.state.user.id,
@@ -3898,6 +4031,7 @@ class WatchOnRepeat {
     }
 
     if (existingIdx !== -1) {
+      if (this.state.currentVideo && this.state.currentVideo.id === videoId) this._historyClearedForCurrentVideo = false;
       history[existingIdx].timestamp = Date.now();
       history[existingIdx].lastPlayed = new Date().toISOString();
       history[existingIdx].title = title || history[existingIdx].title;
@@ -3918,15 +4052,24 @@ class WatchOnRepeat {
     if (this.state.user && window.supabaseClient && platform && platform !== 'local') {
       const nowIso = new Date().toISOString();
       const uid = this.state.user.id;
-      if (title && title !== 'Loading title...') {
+      if (navigator.onLine === false && typeof this.queuePendingHistoryOp === 'function') {
+        this.queuePendingHistoryOp('upsert', { videoId, platform, title, lastPlayed: nowIso });
+      } else if (title && title !== 'Loading title...') {
         supabaseClient.from('user_history').upsert({
           user_id: uid,
           video_id: videoId,
           platform: platform,
           title: title,
           last_played: nowIso
-        }, { onConflict: 'user_id, video_id, platform' }).then(() => {
+        }, { onConflict: 'user_id, video_id, platform' }).then(({ error }) => {
+          if (error && typeof this.queuePendingHistoryOp === 'function') {
+            this.queuePendingHistoryOp('upsert', { videoId, platform, title, lastPlayed: nowIso });
+          }
           if (this.state.activeTab === 'history') this.renderHistoryTab();
+        }).catch(() => {
+          if (typeof this.queuePendingHistoryOp === 'function') {
+            this.queuePendingHistoryOp('upsert', { videoId, platform, title, lastPlayed: nowIso });
+          }
         });
       } else {
         supabaseClient.from('user_history')
@@ -3971,33 +4114,41 @@ class WatchOnRepeat {
     this.renderHistoryTab();
   }
 
-  async deleteHistoryItem(videoId) {
+  async deleteHistoryItem(videoId, platform = null) {
     if (!this.state.user) return;
-
+    const isCurrentMatch = this.state.currentVideo && this.state.currentVideo.id === videoId && (!platform || this.state.currentPlatform === platform);
+    if (isCurrentMatch) {
+      this.state.currentLifetimeLoops = 0;
+      this._historyClearedForCurrentVideo = true;
+      this.updateStatsUI();
+    }
     let history = this.getDb('history');
-    history = history.filter(h => !(h.userId === this.state.user.id && (h.videoId === videoId || h.id === videoId)));
+    history = history.filter(h => !(h.userId === this.state.user.id && (h.videoId === videoId || h.id === videoId) && (!platform || h.platform === platform)));
     this.saveDb('history', history);
-
-    if (window.supabaseClient) {
-      const { error } = await supabaseClient.from('user_history')
-        .update({ last_played: null, loops_count: 0 })
-        .eq('user_id', this.state.user.id)
-        .eq('video_id', videoId);
-        
-      if (error) {
-        console.error("Supabase delete history error:", error);
+    if (window.supabaseClient && navigator.onLine !== false) {
+      try {
+        let q = supabaseClient.from('user_history')
+          .update({ last_played: null, loops_count: 0 })
+          .eq('user_id', this.state.user.id)
+          .eq('video_id', videoId);
+        if (platform) q = q.eq('platform', platform);
+        const { error } = await q;
+        if (error) {
+          console.error("Supabase delete history error:", error);
+          if (typeof this.queuePendingHistoryOp === 'function') this.queuePendingHistoryOp('delete', { videoId, platform });
+        }
+      } catch (e) {
+        if (typeof this.queuePendingHistoryOp === 'function') this.queuePendingHistoryOp('delete', { videoId, platform });
       }
+    } else if (typeof this.queuePendingHistoryOp === 'function') {
+      this.queuePendingHistoryOp('delete', { videoId, platform });
     }
-
     this.showToast('Removed from history', 'trash-2');
-    if (this.state.activeTab === 'history') {
-      this.renderHistoryTab();
-    }
+    if (this.state.activeTab === 'history') this.renderHistoryTab();
   }
 
   async clearHistory() {
     if (!this.state.user) return;
-    
     const confirmed = await this.showCustomConfirm({
       title: 'Clear History',
       message: 'Are you sure you want to clear your entire loop history? This action cannot be undone.',
@@ -4005,31 +4156,31 @@ class WatchOnRepeat {
       okText: 'Clear History'
     });
     if (!confirmed) return;
-
     const btnEl = document.getElementById('clear-history-btn');
     this.setButtonLoading(btnEl, true);
-
     try {
+      this.state.currentLifetimeLoops = 0;
+      if (this.state.currentVideo) this._historyClearedForCurrentVideo = true;
+      this.updateStatsUI();
       let history = this.getDb('history');
       history = history.filter(h => h.userId !== this.state.user.id);
       this.saveDb('history', history);
-      
-      if (window.supabaseClient) {
+      if (window.supabaseClient && navigator.onLine !== false) {
         const { error } = await supabaseClient.from('user_history')
           .update({ last_played: null, loops_count: 0 })
           .eq('user_id', this.state.user.id);
-          
-        if (error) {
-          console.error("Supabase clear history error:", error);
-          throw error;
+        if (error && typeof this.queuePendingHistoryOp === 'function') {
+          this.queuePendingHistoryOp('clear');
         }
+      } else if (typeof this.queuePendingHistoryOp === 'function') {
+        this.queuePendingHistoryOp('clear');
       }
-
       await this.renderHistoryTab();
       this.showToast("Your history has been cleared");
     } catch (e) {
-      console.error("Error clearing history:", e);
-      this.showToast("An error occurred while clearing history", "alert-circle");
+      if (typeof this.queuePendingHistoryOp === 'function') this.queuePendingHistoryOp('clear');
+      await this.renderHistoryTab();
+      this.showToast("History cleared locally — will sync when online", "alert-circle");
     } finally {
       this.setButtonLoading(btnEl, false);
     }
@@ -4700,7 +4851,7 @@ class WatchOnRepeat {
         delBtn.onclick = (e) => {
           e.preventDefault();
           e.stopPropagation();
-          this.deleteHistoryItem(h.videoId || h.id);
+          this.deleteHistoryItem(h.videoId || h.id, h.platform);
         };
         
         wrapper.appendChild(card);
@@ -5697,19 +5848,32 @@ class WatchOnRepeat {
     this.elements.playerContainer.appendChild(video);
     this.state.players.html5 = video;
 
+    video.addEventListener('loadedmetadata', () => {
+      if (video.duration > 0) this.setVideoDuration(video.duration);
+      this.onVideoReady();
+    });
     video.addEventListener('ended', () => {
-      if (this.incrementLoops()) return;
+      if (typeof this.advanceLoopSegment === 'function') {
+        if (this.advanceLoopSegment()) return;
+      } else {
+        if (this.incrementLoops()) return;
+        this.seekToTime(this.state.abLoop.start || 0);
+      }
       video.play();
     });
-
     video.addEventListener('playing', () => {
+      this.state.isPlaying = true;
       this.elements.loopStateText.textContent = "Looping";
       this.elements.loopStateText.className = "stat-value text-green";
+      this.updatePlayPauseUI();
     });
 
     video.addEventListener('pause', () => {
+      this.state.isPlaying = false;
       this.elements.loopStateText.textContent = "Paused";
       this.elements.loopStateText.className = "stat-value text-muted";
+      this.updatePlayPauseUI();
+      this.flushPlaybackProgress();
     });
 
     video.addEventListener('seeked', () => {
@@ -5723,7 +5887,13 @@ class WatchOnRepeat {
     // Parse the id we packed earlier
     const opts = { width: '100%', height: '100%', parent: ['watchonrepeat.com', 'www.watchonrepeat.com', 'app.watchonrepeat.com', window.location.hostname || 'localhost'] };
     if (id.startsWith('video=')) opts.video = id.split('=')[1];
-    else if (id.startsWith('clip=')) opts.collection = id.split('=')[1];
+    else if (id.startsWith('clip=')) {
+      const clipSlug = encodeURIComponent(id.split('=')[1]);
+      const parentHost = encodeURIComponent(window.location.hostname || 'localhost');
+      this.elements.playerContainer.innerHTML = `<iframe src="https://clips.twitch.tv/embed?clip=${clipSlug}&parent=watchonrepeat.com&parent=${parentHost}&autoplay=true" width="100%" height="100%" allowfullscreen frameborder="0"></iframe>`;
+      this.onVideoReady();
+      return;
+    }
     else if (id.startsWith('channel=')) opts.channel = id.split('=')[1];
     else opts.video = id; // fallback
 
@@ -5732,11 +5902,14 @@ class WatchOnRepeat {
       this.state.players.twitch = player;
 
       player.addEventListener(Twitch.Player.READY, () => {
+        this.onVideoReady();
         this.setVideoDuration(player.getDuration() || 0);
 
         player.play();
       });
       player.addEventListener(Twitch.Player.PLAYING, () => {
+        this.state.isPlaying = true;
+        this.updatePlayPauseUI();
         const duration = player.getDuration();
         if (duration > 0 && (!this.state.currentVideoDuration || this.state.currentVideoDuration <= 0)) {
           this.setVideoDuration(duration);
@@ -5745,6 +5918,8 @@ class WatchOnRepeat {
         this.elements.loopStateText.className = "stat-value text-green";
       });
       player.addEventListener(Twitch.Player.PAUSE, () => {
+        this.state.isPlaying = false;
+        this.updatePlayPauseUI();
         this.elements.loopStateText.textContent = "Paused";
         this.elements.loopStateText.className = "stat-value text-muted";
       });
@@ -5863,6 +6038,9 @@ class WatchOnRepeat {
       if (!data || data.context !== 'player.js') return;
       
       if (data.event === 'ready') {
+        iframe.contentWindow.postMessage(JSON.stringify({ method: 'addEventListener', value: 'ended', context: 'player.js' }), '*');
+        iframe.contentWindow.postMessage(JSON.stringify({ method: 'getDuration', context: 'player.js' }), '*');
+        this.onVideoReady();
         iframe.contentWindow.postMessage(JSON.stringify({ method: 'addEventListener', value: 'timeupdate', context: 'player.js' }), '*');
         playerWrapper.play();
       } else if (data.event === 'play') {
@@ -5875,7 +6053,18 @@ class WatchOnRepeat {
         this.elements.loopStateText.textContent = "Paused";
         this.elements.loopStateText.className = "stat-value text-muted";
         this.updatePlayPauseUI();
+      } else if (data.method === 'getDuration' && Number(data.value) > 0) {
+        this.setVideoDuration(Number(data.value));
+      } else if (data.event === 'ended') {
+        if (typeof this.advanceLoopSegment === 'function') {
+          if (this.advanceLoopSegment()) return;
+        } else {
+          if (this.incrementLoops()) return;
+          playerWrapper.seek(this.state.abLoop.start || 0);
+        }
+        playerWrapper.play();
       } else if (data.event === 'timeupdate') {
+        if (data.value && data.value.duration > 0 && !this.state.currentVideoDuration) this.setVideoDuration(data.value.duration);
         playerWrapper.currentTime = data.value.seconds || 0;
       }
     };
@@ -5901,22 +6090,31 @@ class WatchOnRepeat {
       this.state.players.soundcloud = widget;
 
       widget.bind(SC.Widget.Events.READY, () => {
+        this.onVideoReady();
         widget.getDuration((duration) => {
           this.setVideoDuration(duration / 1000);
         });
 
       });
       widget.bind(SC.Widget.Events.PLAY, () => {
+        this.state.isPlaying = true;
+        this.updatePlayPauseUI();
         this.elements.loopStateText.textContent = "Looping";
         this.elements.loopStateText.className = "stat-value text-green";
       });
       widget.bind(SC.Widget.Events.PAUSE, () => {
+        this.state.isPlaying = false;
+        this.updatePlayPauseUI();
         this.elements.loopStateText.textContent = "Paused";
         this.elements.loopStateText.className = "stat-value text-muted";
       });
       widget.bind(SC.Widget.Events.FINISH, () => {
-        if (this.incrementLoops()) return;
-        this.seekToTime(this.state.abLoop.start || 0);
+        if (typeof this.advanceLoopSegment === 'function') {
+          if (this.advanceLoopSegment()) return;
+        } else {
+          if (this.incrementLoops()) return;
+          this.seekToTime(this.state.abLoop.start || 0);
+        }
         widget.play();
       });
     };
@@ -6034,6 +6232,7 @@ class WatchOnRepeat {
     if (p === 'wistia' && this.state.players.wistia) this.state.players.wistia.play();
     if (p === 'facebook' && this.state.players.facebook) this.state.players.facebook.play();
     if (p === 'mixcloud' && this.state.players.mixcloud) this.state.players.mixcloud.play();
+    if (p === 'local' && this.state.players.local) this.state.players.local.playVideo();
     if (p === 'loom' && this.state.players.loom) this.state.players.loom.play();
   }
   
@@ -6048,6 +6247,7 @@ class WatchOnRepeat {
     if (p === 'wistia' && this.state.players.wistia) this.state.players.wistia.pause();
     if (p === 'facebook' && this.state.players.facebook) this.state.players.facebook.pause();
     if (p === 'mixcloud' && this.state.players.mixcloud) this.state.players.mixcloud.pause();
+    if (p === 'local' && this.state.players.local) this.state.players.local.pauseVideo();
     if (p === 'loom' && this.state.players.loom) this.state.players.loom.pause();
   }
 
@@ -6247,7 +6447,8 @@ class WatchOnRepeat {
     if (includeSegments) {
       if (this.state.isMultiSegment && this.state.abLoop.multiSegments && this.state.abLoop.multiSegments.length > 0) {
         // Format: start-end,start-end
-        const segs = this.state.abLoop.multiSegments.map(l => {
+        const validMulti = this.state.abLoop.multiSegments.filter(l => l && l.start !== null && l.end !== null && !isNaN(Number(l.start)) && !isNaN(Number(l.end)));
+        const segs = (validMulti.length > 0 ? validMulti : [{ start: this.state.abLoop.start || 0, end: this.state.abLoop.end || 0, speed: this.state.playbackRate || 1 }]).map(l => {
           let str = `${Number(l.start).toFixed(2)}-${Number(l.end).toFixed(2)}`;
           if (l.speed && Number(l.speed) !== 1) {
             str += `@${l.speed}`;
@@ -6257,8 +6458,9 @@ class WatchOnRepeat {
         urlParams.set('segments', segs);
         
         // Also set the basic start/end for backward compatibility or simple free users
-        urlParams.set('start', this.state.abLoop.multiSegments[0].start);
-        urlParams.set('end', this.state.abLoop.multiSegments[0].end);
+        const firstShareSeg = validMulti.length > 0 ? validMulti[0] : { start: this.state.abLoop.start || 0, end: this.state.abLoop.end || 0 };
+        urlParams.set('start', firstShareSeg.start);
+        urlParams.set('end', firstShareSeg.end);
       } else if (this.state.abLoop.active) {
         urlParams.set('start', this.state.abLoop.start);
         urlParams.set('end', this.state.abLoop.end);
@@ -6721,7 +6923,13 @@ class WatchOnRepeat {
         keyBtn.style.opacity = '0.5';
         keyBtn.style.cursor = 'not-allowed';
       } else {
-        keyBtn.onclick = () => this.startRecordingShortcut(action.id, action.name);
+        keyBtn.onclick = () => {
+          if (!isPremium) {
+            this.openUpgradeModal("Custom keyboard shortcuts are a Premium feature! Upgrade to customize your hotkeys.");
+          } else {
+            this.startRecordingShortcut(action.id, action.name);
+          }
+        };
       }
       
       item.appendChild(titleDiv);
@@ -7453,12 +7661,13 @@ class WatchOnRepeat {
         const history = this.getDb('history');
         const userHistory = history.filter(h => h.userId === this.state.user.id);
         const video = this.state.currentVideo;
-        const pastHistory = userHistory.filter(h => !video || h.videoId !== video.id);
+        const pastHistory = userHistory.filter(h => (!video || h.videoId !== video.id) && Boolean(h.lastPlayed));
+        const activeUserHistory = userHistory.filter(h => Boolean(h.lastPlayed));
         const historyLoops = pastHistory.reduce((sum, h) => sum + (h.loopsCount || 0), 0);
         const finalTotalLoops = historyLoops + (this.state.currentLifetimeLoops || 0);
         
         totalLoopsEl.textContent = this.formatNumber(finalTotalLoops);
-        uniqueVidsEl.textContent = this.formatNumber(userHistory.length);
+        uniqueVidsEl.textContent = this.formatNumber(activeUserHistory.length);
       } else {
         totalLoopsEl.textContent = '0';
         uniqueVidsEl.textContent = '0';
