@@ -1,8 +1,10 @@
-const CACHE_NAME = 'watchonrepeat-v18';
+const CACHE_NAME = 'watchonrepeat-v19';
 const urlsToCache = [
   './',
   './index.html',
   './style.css',
+  './js/vendor/lucide.min.js',
+  './js/vendor/supabase.min.js',
   './app.js'
 ];
 
