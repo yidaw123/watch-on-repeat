@@ -286,18 +286,29 @@
       let shuffledData = data.sort(() => 0.5 - Math.random());
       let selectedData = shuffledData.slice(0, 10);
       
+      const escapeHtml = (unsafe) => {
+        if (unsafe === null || unsafe === undefined) return '';
+        return String(unsafe)
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;")
+          .replace(/'/g, "&#039;");
+      };
+
       selectedData.forEach(instance => {
         const date = new Date(instance.created_at).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+        const safePlatform = /^[a-z0-9_]+$/i.test(instance.platform || '') ? instance.platform : 'video';
         
         let thumbUrl = '';
-        if (instance.platform === 'youtube') {
-          thumbUrl = `https://img.youtube.com/vi/${instance.video_id}/mqdefault.jpg`;
+        if (safePlatform === 'youtube') {
+          thumbUrl = `https://img.youtube.com/vi/${encodeURIComponent(instance.video_id || '')}/mqdefault.jpg`;
         } else {
-          thumbUrl = `data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='90' height='60' viewBox='0 0 90 60'><defs><linearGradient id='g' x1='0%' y1='0%' x2='100%' y2='100%'><stop offset='0%' stop-color='%238b5cf6'/><stop offset='100%' stop-color='%23ec4899'/></linearGradient></defs><rect width='90' height='60' fill='url(%23g)' opacity='0.85'/><text x='45' y='35' font-family='Outfit,sans-serif' font-size='10' font-weight='bold' fill='white' text-anchor='middle'>${instance.platform.toUpperCase()}</text></svg>`;
+          thumbUrl = `data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='90' height='60' viewBox='0 0 90 60'><defs><linearGradient id='g' x1='0%' y1='0%' x2='100%' y2='100%'><stop offset='0%' stop-color='%238b5cf6'/><stop offset='100%' stop-color='%23ec4899'/></linearGradient></defs><rect width='90' height='60' fill='url(%23g)' opacity='0.85'/><text x='45' y='35' font-family='Outfit,sans-serif' font-size='10' font-weight='bold' fill='white' text-anchor='middle'>${safePlatform.toUpperCase()}</text></svg>`;
         }
         
-        const title = instance.video_title || `Shared ${instance.platform} session`;
-        const url = `/?instance=${instance.id}`;
+        const title = instance.video_title || `Shared ${safePlatform} session`;
+        const url = `/?instance=${encodeURIComponent(instance.id || '')}`;
         
         const card = document.createElement('a');
         card.href = url;
@@ -306,13 +317,13 @@
         card.onmouseout = () => { card.style.background = 'rgba(255,255,255,0.02)'; };
         
         card.innerHTML = `
-          <img src="${thumbUrl}" alt="Thumbnail" style="width: 120px; height: 68px; object-fit: cover; border-radius: 6px; background: #000;">
+          <img src="${escapeHtml(thumbUrl)}" alt="Thumbnail" style="width: 120px; height: 68px; object-fit: cover; border-radius: 6px; background: #000;">
           <div style="flex: 1; min-width: 0;">
-            <h4 style="font-size: 1.1rem; color: var(--text-primary); margin-bottom: 0.25rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">${title}</h4>
+            <h4 style="font-size: 1.1rem; color: var(--text-primary); margin-bottom: 0.25rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">${escapeHtml(title)}</h4>
             <div style="display: flex; gap: 0.75rem; font-size: 0.85rem; color: var(--text-muted);">
-              <span style="text-transform: capitalize;"><i data-lucide="video" style="width: 14px; height: 14px; display: inline; margin-right: 4px; vertical-align: -2px;"></i>${instance.platform}</span>
+              <span style="text-transform: capitalize;"><i data-lucide="video" style="width: 14px; height: 14px; display: inline; margin-right: 4px; vertical-align: -2px;"></i>${escapeHtml(safePlatform)}</span>
               <span>&bull;</span>
-              <span><i data-lucide="calendar" style="width: 14px; height: 14px; display: inline; margin-right: 4px; vertical-align: -2px;"></i>${date}</span>
+              <span><i data-lucide="calendar" style="width: 14px; height: 14px; display: inline; margin-right: 4px; vertical-align: -2px;"></i>${escapeHtml(date)}</span>
             </div>
           </div>
           <div style="padding-left: 1rem;">

@@ -411,7 +411,7 @@ class WatchOnRepeat {
       if (userSelectErr && userSelectErr.code !== 'PGRST116') {
         console.warn("Transient error loading user profile; preserving cached tier:", userSelectErr);
         const cachedUser = this.getDb('users').find(u => u && (u.id === user.id || u.email === user.email));
-        tier = (cachedUser && cachedUser.tier) || user.user_metadata?.tier || 'free';
+        tier = (cachedUser && cachedUser.tier) || 'free';
         subscriptionEndDate = cachedUser ? cachedUser.subscriptionEndDate : null;
         cancelAtPeriodEnd = cachedUser ? Boolean(cachedUser.cancelAtPeriodEnd) : false;
       } else if (data) {
@@ -452,7 +452,7 @@ class WatchOnRepeat {
         }
       }
     } else {
-      tier = user.user_metadata?.tier || 'free';
+      tier = 'free';
     }
     
     // user_history sync is now fully handled in DatabaseMixin.syncFromSupabase()
@@ -471,7 +471,7 @@ class WatchOnRepeat {
     
     // Update DB of registered users locally for reference
     const users = this.getDb('users');
-    if (!users.some(u => u.email === this.state.user.email)) {
+    const existingUserIdx = users.findIndex(u => u && (u.id === this.state.user.id || u.email === this.state.user.email)); if (existingUserIdx !== -1) { users[existingUserIdx] = this.state.user; this.saveDb('users', users); } else if (!users.some(u => u.email === this.state.user.email)) {
       users.push(this.state.user);
       this.saveDb('users', users);
     }
@@ -859,7 +859,7 @@ class WatchOnRepeat {
 
     let videoId = urlParams.get('v');
     let rawUrl = urlParams.get('url');
-    let platform = urlParams.get('p') || 'youtube';
+    let platform = (urlParams.get('p') || 'youtube').toLowerCase();
 
     // Parse custom URL shortcuts (e.g. watchonrepeat.com/123456789 or watchonrepeat.com/video/x7abcde)
     const path = window.location.pathname;
@@ -1944,7 +1944,7 @@ class WatchOnRepeat {
           <a href="${window.location.pathname}?v=${encodeURIComponent(v.id)}&p=${encodeURIComponent(v.platform || 'youtube')}" onclick="if (!event.ctrlKey && !event.metaKey && !event.shiftKey && event.button === 0) { event.preventDefault(); app.playPlaylistItem(${v.originalIndex}); }" class="playlist-item ${isActive ? 'active' : ''}" style="display:flex; gap:1rem; padding:0.5rem; border-radius:var(--radius-md); cursor:pointer; text-decoration: none; background: ${isActive ? 'rgba(139, 92, 246, 0.2)' : 'rgba(255,255,255,0.02)'}; border: 1px solid ${isActive ? 'var(--primary-color)' : 'transparent'}; transition: background 0.2s;">
             <div style="display:flex; align-items:center; justify-content:center; min-width: 24px; font-size: 0.85rem; font-weight: bold; color: var(--text-muted);">${v.originalIndex + 1}</div>
             <div style="position:relative; width:100px; height:56px; flex-shrink:0; border-radius:4px; overflow:hidden;">
-              <img src="${v.thumbnail}" style="width:100%; height:100%; object-fit:cover;">
+              <img src="${this.escapeHtml(v.thumbnail)}" style="width:100%; height:100%; object-fit:cover;">
               ${progressHtml}
             </div>
             <div style="flex:1; display:flex; flex-direction:column; justify-content:center;">
@@ -2054,6 +2054,8 @@ class WatchOnRepeat {
 
   async  loadVideo(id, platform = 'youtube') {
     const isValidPlatformId = (plat, vid) => {
+      const validPlatforms = ['youtube', 'vimeo', 'dailymotion', 'twitch', 'soundcloud', 'mixcloud', 'loom', 'wistia', 'facebook', 'html5', 'local'];
+      if (!plat || typeof plat !== 'string' || !validPlatforms.includes(plat)) return false;
       if (!vid || typeof vid !== 'string') return false;
       if (/[<>"'`]|javascript:/i.test(vid)) return false;
       if (plat === 'local') return true;
@@ -2527,7 +2529,8 @@ class WatchOnRepeat {
   }
 
   updatePlatformBadge(platform) {
-    this.elements.platformBadge.className = `platform-indicator ${platform}`;
+    const safePlatformClass = /^[a-z0-9_-]+$/i.test(platform || '') ? platform : 'video';
+    this.elements.platformBadge.className = `platform-indicator ${safePlatformClass}`;
     
     let iconName = 'video';
     if (platform === 'youtube') iconName = 'youtube';
@@ -2539,7 +2542,7 @@ class WatchOnRepeat {
     else if (platform === 'html5') iconName = 'monitor-play';
     else if (platform === 'local') iconName = 'hard-drive';
     
-    this.elements.platformBadge.innerHTML = `<i data-lucide="${iconName}"></i><span id="platform-text">${platform.charAt(0).toUpperCase() + platform.slice(1)}</span>`;
+    this.elements.platformBadge.innerHTML = `<i data-lucide="${iconName}"></i><span id="platform-text">${this.escapeHtml(platform.charAt(0).toUpperCase() + platform.slice(1))}</span>`;
     setTimeout(() => {
       if (window.lucide) window.lucide.createIcons();
     }, 10);
@@ -4946,7 +4949,7 @@ class WatchOnRepeat {
       <div class="video-card-details">
         <h4 class="video-card-title">${rankPrefix}${this.escapeHtml(titleText)}</h4>
         <div class="video-card-meta">
-          <span class="badge">${video.platform}</span>
+          <span class="badge">${this.escapeHtml(video.platform)}</span>
           ${subMeta}
         </div>
       </div>
@@ -5936,7 +5939,7 @@ class WatchOnRepeat {
 
   // --- Facebook Controller ---
   initFacebookPlayer(id) {
-    this.elements.playerContainer.innerHTML = `<div class="fb-video" data-href="https://www.facebook.com/video.php?v=${id}" data-width="auto" data-show-text="false" data-autoplay="true" data-allowfullscreen="true" data-controls="true"></div>`;
+    this.elements.playerContainer.innerHTML = `<div class="fb-video" data-href="https://www.facebook.com/video.php?v=${this.escapeHtml(id)}" data-width="auto" data-show-text="false" data-autoplay="true" data-allowfullscreen="true" data-controls="true"></div>`;
     
     const setupFB = () => {
       if (window.FB && window.FB.XFBML) {
@@ -5987,7 +5990,7 @@ class WatchOnRepeat {
 
   // --- Mixcloud Controller ---
   initMixcloudPlayer(id) {
-    this.elements.playerContainer.innerHTML = `<iframe id="mixcloud-player-target" width="100%" height="100%" src="https://www.mixcloud.com/widget/iframe/?hide_cover=1&feed=/${id}/" frameborder="0"></iframe>`;
+    this.elements.playerContainer.innerHTML = `<iframe id="mixcloud-player-target" width="100%" height="100%" src="https://www.mixcloud.com/widget/iframe/?hide_cover=1&feed=/${this.escapeHtml(id)}/" frameborder="0"></iframe>`;
     
     const setupMixcloud = () => {
       if (window.Mixcloud && window.Mixcloud.PlayerWidget) {
@@ -6019,7 +6022,7 @@ class WatchOnRepeat {
 
   // --- Loom Controller ---
   initLoomPlayer(id) {
-    this.elements.playerContainer.innerHTML = `<iframe id="loom-player-target" src="https://www.loom.com/embed/${id}?autoplay=1" frameborder="0" webkitallowfullscreen mozallowfullscreen allowfullscreen style="width: 100%; height: 100%;"></iframe>`;
+    this.elements.playerContainer.innerHTML = `<iframe id="loom-player-target" src="https://www.loom.com/embed/${this.escapeHtml(id)}?autoplay=1" frameborder="0" webkitallowfullscreen mozallowfullscreen allowfullscreen style="width: 100%; height: 100%;"></iframe>`;
     
     const iframe = document.getElementById('loom-player-target');
     
@@ -6124,7 +6127,7 @@ class WatchOnRepeat {
   }
 
   initWistiaPlayer(id) {
-    this.elements.playerContainer.innerHTML = `<div class="wistia_embed wistia_async_${id}" style="width:100%;height:100%;"></div>`;
+    this.elements.playerContainer.innerHTML = `<div class="wistia_embed wistia_async_${this.escapeHtml(id)}" style="width:100%;height:100%;"></div>`;
     
     window._wq = window._wq || [];
     window._wq.push({ 
@@ -7211,10 +7214,10 @@ class WatchOnRepeat {
               <span style="font-weight: 500; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: flex; align-items: center; gap: 6px;">
                 ${this.escapeHtml(videoGroup.title)}
               </span>
-              <span style="font-size: 11px; color: #888; text-transform: uppercase;">${videoGroup.platform}</span>
+              <span style="font-size: 11px; color: #888; text-transform: uppercase;">${this.escapeHtml(videoGroup.platform)}</span>
             </div>
           </a>
-          <button type="button" class="btn-icon-delete" onclick="event.preventDefault(); event.stopPropagation(); app.deleteSavedLoops('${videoIdsString}', false)" title="Delete all loops for this video"><i data-lucide="trash-2"></i></button>
+          <button type="button" class="btn-icon-delete" onclick="event.preventDefault(); event.stopPropagation(); app.deleteSavedLoops('${this.escapeHtml(videoIdsString)}', false)" title="Delete all loops for this video"><i data-lucide="trash-2"></i></button>
         </div>
         <div style="padding: 8px 12px; display: flex; flex-direction: column; gap: 6px;">
       `;
@@ -7238,18 +7241,18 @@ class WatchOnRepeat {
       videoGroup.segments.sort((a, b) => a.start - b.start);
       
       videoGroup.segments.forEach(seg => {
-        const urlParams = `?v=${encodeURIComponent(seg.videoId)}&p=${seg.platform}&start=${seg.start}&end=${seg.end}`;
+        const urlParams = `?v=${encodeURIComponent(seg.videoId)}&p=${encodeURIComponent(seg.platform)}&start=${encodeURIComponent(seg.start)}&end=${encodeURIComponent(seg.end)}`;
         
         segmentsHtml += `
           <div style="display: flex; align-items: center; gap: 8px;">
-            <input type="checkbox" class="checkbox saved-loop-item-checkbox" data-video-id="${videoGroup.platform}_${videoGroup.videoId}" value="${seg.id}" onchange="app.checkSavedLoopSelection()" style="cursor: pointer; border-radius: 4px; border: 2px solid #888; background: #1a1c23; width: 18px; height: 18px; accent-color: var(--primary-color);">
-            <div style="flex: 1; display: flex; justify-content: space-between; align-items: center; padding: 8px; background: rgba(0,0,0,0.2); border-radius: 4px; color: white; transition: background 0.2s; cursor: pointer;" onclick="history.pushState(null, '', '${urlParams}'); app.handleRouting();" onmouseover="this.style.background='rgba(255,255,255,0.05)'" onmouseout="this.style.background='rgba(0,0,0,0.2)'">
+            <input type="checkbox" class="checkbox saved-loop-item-checkbox" data-video-id="${this.escapeHtml(videoGroup.platform)}_${this.escapeHtml(videoGroup.videoId)}" value="${this.escapeHtml(seg.id)}" onchange="app.checkSavedLoopSelection()" style="cursor: pointer; border-radius: 4px; border: 2px solid #888; background: #1a1c23; width: 18px; height: 18px; accent-color: var(--primary-color);">
+            <div style="flex: 1; display: flex; justify-content: space-between; align-items: center; padding: 8px; background: rgba(0,0,0,0.2); border-radius: 4px; color: white; transition: background 0.2s; cursor: pointer;" onclick="history.pushState(null, '', '${this.escapeHtml(urlParams)}'); app.handleRouting();" onmouseover="this.style.background='rgba(255,255,255,0.05)'" onmouseout="this.style.background='rgba(0,0,0,0.2)'">
               <span style="font-weight: 500; font-size: 13px;">${this.escapeHtml(seg._computedName)}</span>
               <span style="font-size: 12px; color: #888; font-family: monospace;">${this.formatTime(seg.start)} - ${this.formatTime(seg.end)}</span>
             </div>
             <div style="display: flex; gap: 4px;">
-              <button type="button" class="btn-icon-action" onclick="event.preventDefault(); event.stopPropagation(); app.renameSavedLoop('${seg.id}')" title="Rename this loop"><i data-lucide="edit-3"></i></button>
-              <button type="button" class="btn-icon-delete" onclick="event.preventDefault(); event.stopPropagation(); app.deleteSavedLoops('${seg.id}', true)" title="Delete this loop"><i data-lucide="trash-2"></i></button>
+              <button type="button" class="btn-icon-action" onclick="event.preventDefault(); event.stopPropagation(); app.renameSavedLoop('${this.escapeHtml(seg.id)}')" title="Rename this loop"><i data-lucide="edit-3"></i></button>
+              <button type="button" class="btn-icon-delete" onclick="event.preventDefault(); event.stopPropagation(); app.deleteSavedLoops('${this.escapeHtml(seg.id)}', true)" title="Delete this loop"><i data-lucide="trash-2"></i></button>
             </div>
           </div>
         `;
@@ -7428,21 +7431,21 @@ class WatchOnRepeat {
         const thumbUrl = sess.thumbnail || this.getThumbnailUrl(sess.platform, sess.videoId);
         html += `
           <div class="video-card note-item" style="display: flex; justify-content: space-between; align-items: center; padding: 12px; background: rgba(255,255,255,0.02); border: 1px solid #333; border-radius: 8px; margin-bottom: 8px;">
-            <div style="flex: 1; min-width: 0; display: flex; gap: 12px; align-items: center; cursor: pointer;" onclick="app.loadInstance('${sess.id}')">
+            <div style="flex: 1; min-width: 0; display: flex; gap: 12px; align-items: center; cursor: pointer;" onclick="app.loadInstance('${this.escapeHtml(sess.id)}')">
               <img src="${this.escapeHtml(thumbUrl)}" style="width: 80px; height: 45px; object-fit: cover; border-radius: 4px;" alt="thumbnail" onerror="this.src='data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxMDAlIiBoZWlnaHQ9IjEwMCUiLz48L3N2Zz4='">
               <div style="flex: 1; min-width: 0;">
                 <h4 style="margin: 0 0 4px 0; font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 600; color: white;">${this.escapeHtml(sess.title)}</h4>
                 <div style="display: flex; gap: 8px; align-items: center; color: #888; font-size: 12px;">
-                  <span style="text-transform: uppercase;"><i data-lucide="${sess.platform === 'local' ? 'folder' : 'video'}" style="width: 12px; height: 12px; display: inline; margin-right: 2px;"></i>${sess.platform}</span>
+                  <span style="text-transform: uppercase;"><i data-lucide="${sess.platform === 'local' ? 'folder' : 'video'}" style="width: 12px; height: 12px; display: inline; margin-right: 2px;"></i>${this.escapeHtml(sess.platform)}</span>
                   <span>&bull;</span>
                   <span>${dateStr}</span>
                 </div>
               </div>
             </div>
             <div style="display: flex; gap: 8px; align-items: center; margin-left: 12px; flex-shrink: 0;">
-              <button class="btn-icon-action" onclick="app.renameSavedSession('${sess.id}')" title="Rename Session"><i data-lucide="edit-3"></i></button>
-              <button class="btn-icon-action" onclick="app.shareSavedSession('${sess.id}')" title="Share Session"><i data-lucide="link"></i></button>
-              <button class="btn-icon-delete" onclick="app.deleteSavedSession('${sess.id}')" title="Delete Session"><i data-lucide="trash-2"></i></button>
+              <button class="btn-icon-action" onclick="app.renameSavedSession('${this.escapeHtml(sess.id)}')" title="Rename Session"><i data-lucide="edit-3"></i></button>
+              <button class="btn-icon-action" onclick="app.shareSavedSession('${this.escapeHtml(sess.id)}')" title="Share Session"><i data-lucide="link"></i></button>
+              <button class="btn-icon-delete" onclick="app.deleteSavedSession('${this.escapeHtml(sess.id)}')" title="Delete Session"><i data-lucide="trash-2"></i></button>
             </div>
           </div>
         `;
@@ -7738,7 +7741,7 @@ class WatchOnRepeat {
         <div class="video-card-details">
           <h4 class="video-card-title">${this.escapeHtml(displayName)}</h4>
           <div class="video-card-meta">
-            <span class="badge">${seg.platform}</span>
+            <span class="badge">${this.escapeHtml(seg.platform)}</span>
             <span>Loops: <strong>${seg.loops}</strong></span> &bull; <span>${timeStr}</span>
           </div>
         </div>

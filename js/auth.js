@@ -376,7 +376,7 @@ class AuthMixin {
     if (!this.state.user) return 'free';
     
     // Check all possible locations for tier in descending order of priority
-    const explicitTier = this.state.user.tier || (this.state.user.user_metadata && this.state.user.user_metadata.tier);
+    const explicitTier = this.state.user.tier;
     if (explicitTier === 'pro') return 'pro';
     if (explicitTier === 'premium' || this.state.user.isPremium) return 'premium';
     
