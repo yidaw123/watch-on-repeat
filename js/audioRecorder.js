@@ -316,8 +316,8 @@ class AudioRecorderMixin {
 
   setupAudioListeners(audioEl) {
     audioEl.addEventListener('timeupdate', () => {
-      // Don't update display if currently recording
-      if (this.state.audio && this.state.audio.isRecording) return;
+      // Don't update display if currently recording or after recording was deleted/detached
+      if (!this.state.audio || this.state.audio.isRecording || this.state.audio.audioEl !== audioEl || !this.state.audio.blobUrl) return;
       
       const display = document.getElementById('recording-time-display');
       let rawDur = audioEl.duration;
@@ -444,6 +444,7 @@ class AudioRecorderMixin {
     
     if (this.state.audio.blobUrl === targetUrl) {
       this.state.audio.blobUrl = null;
+      this.state.audio.duration = 0;
       if (this.state.audio.audioEl) {
         this.state.audio.audioEl.pause();
         this.state.audio.audioEl.removeAttribute('src');
@@ -522,6 +523,24 @@ class AudioRecorderMixin {
     if (recsToDelete.length === 0) return;
     
     try {
+      const deletingActive = Boolean(this.state.audio.blobUrl && recsToDelete.some(r => r.blobUrl === this.state.audio.blobUrl));
+      if (deletingActive) {
+        this.state.audio.wantsSync = false;
+        this.state.audio.blobUrl = null;
+        this.state.audio.duration = 0;
+        if (this.state.audio.audioEl) {
+          this.state.audio.audioEl.pause();
+          this.state.audio.audioEl.removeAttribute('src');
+          this.state.audio.audioEl.load();
+          this.state.audio.audioEl = null;
+        }
+        document.getElementById('play-recording-btn')?.classList.add('hidden');
+        document.getElementById('download-recording-btn')?.classList.add('hidden');
+        document.getElementById('delete-recording-btn')?.classList.add('hidden');
+        document.getElementById('recording-volume')?.classList.add('hidden');
+        const display = document.getElementById('recording-time-display');
+        if (display) display.textContent = `00:00 / ${this._getMaxRecordingLabel()}`;
+      }
       for (const rec of recsToDelete) {
         if (rec.blobUrl && rec.blobUrl.startsWith('blob:')) {
           URL.revokeObjectURL(rec.blobUrl);
